@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars and fill in your values.
+
+region   = "us-east-1"
+name     = "metaphor-nat"
+vpc_id   = "vpc-0123456789abcdef0"
+vpc_cidr = "10.0.0.0/16"
+
+# Public subnet (with an internet gateway route) for the NAT instance.
+public_subnet_id = "subnet-0123456789abcdef0"
+
+# Private route tables: each gets a 0.0.0.0/0 route through the instance.
+private_route_table_ids = [
+  "rtb-0123456789abcdef0",
+]
+
+# Pin a published version (e.g. "1.4.0") for reproducible rollouts.
+# gateway_version = "latest"
+
+# t4g.small handles most workloads; t4g.medium for up to 9.5 Gbps.
+# instance_type = "t4g.small"

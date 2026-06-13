@@ -1,0 +1,10 @@
+# Terraform state and workspace files
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+*.auto.tfvars
+
+# Lambda archive built by the archive provider at plan time
+modules/gwlb/lambda/*.zip

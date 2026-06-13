@@ -1,0 +1,53 @@
+# Copy to terraform.tfvars and fill in your values.
+
+region   = "us-east-1"
+name     = "metaphor-gw"
+vpc_id   = "vpc-0123456789abcdef0"
+vpc_cidr = "10.0.0.0/16"
+
+# One entry per AZ; the three lists are paired by index.
+endpoint_subnet_ids = [
+  "subnet-0aaaaaaaaaaaaaaaa", # us-east-1a private
+  "subnet-0bbbbbbbbbbbbbbbb", # us-east-1b private
+]
+private_route_table_ids = [
+  "rtb-0aaaaaaaaaaaaaaaa", # us-east-1a
+  "rtb-0bbbbbbbbbbbbbbbb", # us-east-1b
+]
+public_subnet_ids = [
+  "subnet-0cccccccccccccccc", # us-east-1a public
+  "subnet-0dddddddddddddddd", # us-east-1b public
+]
+
+# Egress IP contract:
+#   eips_per_az = 0 (default): every instance auto-allocates a fresh EIP at
+#     launch and releases it at terminate. Egress IPs change on every
+#     instance refresh; nothing to allowlist, nothing to manage.
+#   eips_per_az = 1: one stable IP per AZ. During an instance refresh the
+#     egress IP briefly flaps (~1-2 min) to a transient EIP, then returns
+#     to the stable one. Provide 1 allocation per public subnet.
+#   eips_per_az = 2 (or more): blue/green pool. The egress IP set is always
+#     exactly the configured pool, so downstream allowlists never see an
+#     unknown IP. Provide eips_per_az allocations per public subnet,
+#     grouped per subnet in order. Use at least 2 when desired_capacity is
+#     1 per AZ so a refresh has a free slot.
+eips_per_az        = 0
+eip_allocation_ids = []
+
+# Example for eips_per_az = 2 with the two AZs above. The first two
+# allocations are AZ a's pool, the next two are AZ b's pool:
+# eips_per_az = 2
+# eip_allocation_ids = [
+#   "eipalloc-0aaaa1111111111111", # us-east-1a pool
+#   "eipalloc-0aaaa2222222222222", # us-east-1a pool
+#   "eipalloc-0bbbb1111111111111", # us-east-1b pool
+#   "eipalloc-0bbbb2222222222222", # us-east-1b pool
+# ]
+
+# Fleet sizing: one instance per AZ is typical.
+min_size         = 1
+max_size         = 3
+desired_capacity = 2
+
+# Pin a published version (e.g. "1.4.0") for reproducible rollouts.
+# gateway_version = "latest"

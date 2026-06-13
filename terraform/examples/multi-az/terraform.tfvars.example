@@ -1,0 +1,19 @@
+# Copy to terraform.tfvars and fill in your values.
+
+region   = "us-east-1"
+name     = "metaphor-nat"
+vpc_id   = "vpc-0123456789abcdef0"
+vpc_cidr = "10.0.0.0/16"
+
+# One NAT instance per AZ. Keep each AZ's private route table pointing at
+# the instance in the same AZ to avoid cross-AZ data transfer.
+availability_zones = {
+  "us-east-1a" = {
+    public_subnet_id       = "subnet-0aaaaaaaaaaaaaaaa"
+    private_route_table_id = "rtb-0aaaaaaaaaaaaaaaa"
+  }
+  "us-east-1b" = {
+    public_subnet_id       = "subnet-0bbbbbbbbbbbbbbbb"
+    private_route_table_id = "rtb-0bbbbbbbbbbbbbbbb"
+  }
+}

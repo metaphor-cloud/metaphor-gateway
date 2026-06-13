@@ -1,0 +1,1101 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::LanguageExtensions
+Description: >-
+  Metaphor Gateway - High-performance eBPF NAT Gateway for AWS.
+  Deploys a Gateway Load Balancer, an Auto Scaling group of dual-ENI NAT
+  instances, GWLB endpoints, and 0.0.0.0/0 routes in your private route
+  tables. Supports any number of availability zones.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network Configuration
+        Parameters:
+          - VpcId
+          - VpcCidr
+      - Label:
+          default: Public Subnets (NAT Internet Egress)
+        Parameters:
+          - PublicSubnets
+          - EipAllocationIds
+          - EipsPerAz
+      - Label:
+          default: GWLB Endpoints & Private Routing (parallel lists, one entry per AZ)
+        Parameters:
+          - AvailabilityZoneIndexes
+          - EndpointSubnetIds
+          - PrivateRouteTableIds
+      - Label:
+          default: Instance Configuration
+        Parameters:
+          - GatewayVersion
+          - InstanceType
+          - DesiredCapacity
+          - MinSize
+          - MaxSize
+    ParameterLabels:
+      VpcId:
+        default: VPC
+      VpcCidr:
+        default: VPC CIDR Block
+      PublicSubnets:
+        default: Public Subnets (one per AZ, matching endpoint subnets)
+      EipAllocationIds:
+        default: Elastic IP Allocation IDs (optional, comma-separated)
+      EipsPerAz:
+        default: EIPs per AZ (0=ephemeral, 1=stable-with-flap, 2+=blue/green)
+      AvailabilityZoneIndexes:
+        default: AZ index list (0,1 for two AZs)
+      EndpointSubnetIds:
+        default: GWLB Endpoint Subnet IDs (one per AZ)
+      PrivateRouteTableIds:
+        default: Private Route Table IDs (one per AZ)
+      GatewayVersion:
+        default: Metaphor Gateway Version
+      InstanceType:
+        default: NAT Instance Type
+      DesiredCapacity:
+        default: Desired Number of NAT Instances
+      MinSize:
+        default: Minimum Instances
+      MaxSize:
+        default: Maximum Instances
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC where Metaphor Gateway will be deployed.
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block of your VPC (e.g. 10.0.0.0/16). Used for security group rules.
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
+    ConstraintDescription: Must be a valid CIDR block (e.g. 10.0.0.0/16).
+
+  PublicSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Public subnets with internet gateway routes for NAT egress.
+      One public subnet per AZ, matching the endpoint subnets.
+
+  EipAllocationIds:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional comma-separated Elastic IP allocation IDs. Length must be
+      EipsPerAz * number_of_public_subnets. Order matters: the first EipsPerAz
+      allocations are the pool for the first public subnet (by index), the
+      next EipsPerAz for the second subnet, etc. Empty when EipsPerAz=0.
+      Example with EipsPerAz=2 and 2 AZs: eipalloc-a,eipalloc-b,eipalloc-c,eipalloc-d
+      (a,b are AZ-0's pool; c,d are AZ-1's pool).
+
+  EipsPerAz:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: >-
+      Number of pre-allocated EIPs per AZ. Controls the egress IP contract:
+      0 = pure ephemeral (each instance auto-allocates a fresh EIP, released
+        at terminate). Egress IPs change every refresh; nothing to allowlist.
+      1 = one stable IP per AZ, with a brief flap to a transient EIP during
+        the refresh window (~1-2 min). The egress IP returns to the slot
+        after the refresh. Cheapest option if you only need one IP per AZ
+        in steady state and can tolerate the flap.
+      2+ = blue/green-style pool. New instances claim a free pool slot,
+        existing instances keep theirs until terminate, then release back to
+        the pool. No transient EIPs allocated, so the egress IP set is exactly
+        the pool. Use this if downstream services strictly require an
+        allowlist. Set EipsPerAz to at least the refresh-time peak instance
+        count per AZ (typically 2 for desired=1 refresh).
+
+  AvailabilityZoneIndexes:
+    Type: CommaDelimitedList
+    Default: '0,1'
+    Description: >-
+      Zero-based index for each AZ you are deploying into: 0,1 for two AZs;
+      0,1,2 for three; and so on. This drives how many GWLB endpoints and routes
+      are created and selects the matching entry (by position) from
+      EndpointSubnetIds and PrivateRouteTableIds. Its length must equal those
+      two lists.
+
+  EndpointSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Subnets where the GWLB endpoints are created (typically private subnets),
+      one per AZ, in the same order as AvailabilityZoneIndexes. The GWLB and the
+      NAT instances also live here (two-tier architecture).
+
+  PrivateRouteTableIds:
+    Type: CommaDelimitedList
+    Description: >-
+      Private route table IDs, one per AZ, in the same order. Each receives a
+      0.0.0.0/0 route to its AZ's GWLB endpoint.
+
+  GatewayVersion:
+    Type: String
+    Default: latest
+    AllowedPattern: '^(latest|[0-9A-Za-z][0-9A-Za-z._-]*)$'
+    Description: >-
+      Metaphor Gateway version to run. Use 'latest' to always launch the newest
+      published AMI (resolved from AWS Marketplace at instance launch time), or
+      pin to a specific published version (e.g. 1.4.0) for reproducible rollouts.
+      The launch template resolves
+      resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/<this value>, so
+      the value must be 'latest' or a version label the seller has published.
+      Changing a pinned version triggers a rolling instance replacement.
+
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues:
+      - t4g.nano
+      - t4g.micro
+      - t4g.small
+      - t4g.medium
+      - t4g.large
+      - c6g.medium
+      - c6g.large
+      - c6g.xlarge
+      - c7g.medium
+      - c7g.large
+      - c7g.xlarge
+    Description: >-
+      EC2 instance type for NAT instances (ARM64/Graviton).
+      t4g.small handles most workloads; t4g.medium for up to 9.5 Gbps.
+
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+    Description: Number of NAT instances to launch initially.
+
+  MinSize:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: Minimum number of NAT instances in the Auto Scaling group.
+
+  MaxSize:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+    Description: Maximum number of NAT instances in the Auto Scaling group.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Security Groups
+  # ---------------------------------------------------------------------------
+  GeneveSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Metaphor Gateway - GENEVE interface (GWLB-facing)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: udp
+          FromPort: 6081
+          ToPort: 6081
+          CidrIp: !Ref VpcCidr
+          Description: GENEVE from GWLB
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref VpcCidr
+          Description: Health checks from GWLB
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: !Ref VpcCidr
+          Description: VPC internal traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-geneve-sg'
+
+  PublicEniSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Metaphor Gateway - Public ENI (internet-facing)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Internet egress for NAT traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-sg'
+
+  # ---------------------------------------------------------------------------
+  # Gateway Load Balancer
+  # ---------------------------------------------------------------------------
+  GatewayLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${AWS::StackName}-gwlb'
+      Type: gateway
+      Subnets:
+        Ref: EndpointSubnetIds
+      LoadBalancerAttributes:
+        # AZ-isolated routing: traffic entering an endpoint in AZ-X only
+        # reaches targets in AZ-X. Aligns with per-AZ EIP egress, avoids
+        # cross-AZ data transfer charges, and contains failure domains.
+        # Operators who explicitly want cross-AZ failover must override
+        # this attribute and accept that mid-flow state will not transfer
+        # across AZ boundaries.
+        - Key: load_balancing.cross_zone.enabled
+          Value: 'false'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-gwlb'
+
+  GWLBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-tg'
+      Port: 6081
+      Protocol: GENEVE
+      TargetType: instance
+      VpcId: !Ref VpcId
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: '8080'
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        # Keep flows pinned to the same target through drain (default, but
+        # explicit so future regressions are caught in review). The gateway's
+        # GWLB flow-cookie state is per-instance, so rebalancing a mid-flow
+        # connection to a different target would break the GENEVE return path.
+        - Key: target_failover.on_deregistration
+          Value: no_rebalance
+        - Key: target_failover.on_unhealthy
+          Value: no_rebalance
+        # Maximum drain window: gives existing flows up to 350s to finish
+        # before the deregistering target is removed.
+        - Key: deregistration_delay.timeout_seconds
+          Value: '350'
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-tg'
+
+  GWLBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref GatewayLoadBalancer
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref GWLBTargetGroup
+
+  GWLBEndpointService:
+    Type: AWS::EC2::VPCEndpointService
+    Properties:
+      GatewayLoadBalancerArns:
+        - !Ref GatewayLoadBalancer
+      AcceptanceRequired: false
+
+  # ---------------------------------------------------------------------------
+  # GWLB endpoint and private default route, one per AZ.
+  #
+  # Fn::ForEach (the AWS::LanguageExtensions transform) expands one endpoint and
+  # one route per entry in AvailabilityZoneIndexes. Idx is the 0-based position,
+  # so Fn::Select picks each AZ's endpoint subnet and route table from the
+  # parallel lists, and Fn::Sub links the route to its endpoint by logical ID.
+  # ---------------------------------------------------------------------------
+  Fn::ForEach::Endpoints:
+    - Idx
+    - Ref: AvailabilityZoneIndexes
+    - 'GWLBEndpoint${Idx}':
+        Type: AWS::EC2::VPCEndpoint
+        Metadata:
+          # SubnetIds is selected from a list, which cfn-lint cannot resolve to
+          # a literal to match the subnet-id pattern. It is a real subnet ID at
+          # deploy time.
+          cfn-lint:
+            config:
+              ignore_checks:
+                - E1154
+                - E1155
+        Properties:
+          VpcId: !Ref VpcId
+          ServiceName: !Sub 'com.amazonaws.vpce.${AWS::Region}.${GWLBEndpointService}'
+          VpcEndpointType: GatewayLoadBalancer
+          SubnetIds:
+            - !Select [!Ref Idx, !Ref EndpointSubnetIds]
+      'PrivateRoute${Idx}':
+        Type: AWS::EC2::Route
+        Properties:
+          RouteTableId: !Select [!Ref Idx, !Ref PrivateRouteTableIds]
+          DestinationCidrBlock: 0.0.0.0/0
+          VpcEndpointId:
+            Ref:
+              Fn::Sub: 'GWLBEndpoint${Idx}'
+
+  # ---------------------------------------------------------------------------
+  # IAM Role for NAT Instances
+  #
+  # Minimal set required by gossip (cookie-state replication between peers):
+  # read the shared HMAC secret from SSM (SecureString, hence kms:Decrypt via
+  # the SSM service) and discover same-ASG peers via ec2:DescribeInstances.
+  # ---------------------------------------------------------------------------
+  GatewayInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: GatewayGossip
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                Resource: '*'
+
+  GatewayInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref GatewayInstanceRole
+
+  # ---------------------------------------------------------------------------
+  # Gossip: UDP 7470 between peers, shared HMAC key as an SSM SecureString
+  # ---------------------------------------------------------------------------
+  GossipIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref GeneveSecurityGroup
+      IpProtocol: udp
+      FromPort: 7470
+      ToPort: 7470
+      SourceSecurityGroupId: !Ref GeneveSecurityGroup
+      Description: Gossip state sync between gateway peers
+
+  GossipSecretFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: GossipSecretManage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+
+  GossipSecretFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-gossip-secret'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt GossipSecretFunctionRole.Arn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          import boto3, secrets, base64, json, urllib.request
+          ssm = boto3.client('ssm')
+          def cfn_send(event, context, status, data):
+              body = json.dumps({
+                  'Status': status,
+                  'Reason': 'See ' + context.log_stream_name,
+                  'PhysicalResourceId': event.get('PhysicalResourceId', context.log_stream_name),
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'Data': data,
+              }).encode()
+              req = urllib.request.Request(event['ResponseURL'], data=body, headers={'content-type': ''}, method='PUT')
+              urllib.request.urlopen(req)
+          def handler(event, context):
+              name = event['ResourceProperties']['ParameterName']
+              try:
+                  if event['RequestType'] == 'Delete':
+                      try:
+                          ssm.delete_parameter(Name=name)
+                      except ssm.exceptions.ParameterNotFound:
+                          pass
+                  elif event['RequestType'] == 'Create':
+                      secret = base64.b64encode(secrets.token_bytes(32)).decode()
+                      try:
+                          ssm.put_parameter(Name=name, Value=secret, Type='SecureString', Overwrite=False)
+                      except ssm.exceptions.ParameterAlreadyExists:
+                          pass
+                  cfn_send(event, context, 'SUCCESS', {'ParameterName': name})
+              except Exception as e:
+                  cfn_send(event, context, 'FAILED', {'Error': str(e)})
+
+  GossipHmacSecret:
+    Type: Custom::GossipSecret
+    Properties:
+      ServiceToken: !GetAtt GossipSecretFunction.Arn
+      ParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
+
+  # ---------------------------------------------------------------------------
+  # Orphan EIP cleanup (runs on stack delete only)
+  # ---------------------------------------------------------------------------
+  # The ENI Manager Lambda allocates EIPs dynamically (auto-allocated AZ-slot
+  # and transient-during-refresh) and tags them with metaphor:stack-name=<stack>.
+  # In the normal terminate-hook path they get released, but if a refresh aborts
+  # mid-flight or CFN force-deletes the ASG, they can leak. EipCleanup is a
+  # belt-and-braces sweeper: on stack DELETE, it lists EIPs by stack-name tag
+  # and releases them. User-provided EIPs (not tagged with stack-name) are not
+  # touched.
+  EipCleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EipAndEniCleanup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeAddresses
+                  - ec2:DisassociateAddress
+                  - ec2:ReleaseAddress
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DetachNetworkInterface
+                  - ec2:DeleteNetworkInterface
+                Resource: '*'
+
+  EipCleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-eip-cleanup'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt EipCleanupRole.Arn
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import boto3, json, time, urllib.request
+          ec2 = boto3.client('ec2')
+          def cfn_send(event, context, status, data=None):
+              body = json.dumps({
+                  'Status': status,
+                  'Reason': 'See ' + context.log_stream_name,
+                  'PhysicalResourceId': event.get('PhysicalResourceId', context.log_stream_name),
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'Data': data or {},
+              }).encode()
+              req = urllib.request.Request(event['ResponseURL'], data=body, headers={'content-type': ''}, method='PUT')
+              urllib.request.urlopen(req)
+          def release_orphan_eips(stack):
+              addrs = ec2.describe_addresses(Filters=[
+                  {'Name': 'tag:metaphor:stack-name', 'Values': [stack]},
+              ])['Addresses']
+              for a in addrs:
+                  aid = a.get('AssociationId')
+                  alid = a.get('AllocationId')
+                  if aid:
+                      try:
+                          ec2.disassociate_address(AssociationId=aid)
+                          print(f'Disassociated {aid}')
+                      except Exception as e:
+                          print(f'disassociate {aid} failed: {e}')
+                  if alid:
+                      try:
+                          ec2.release_address(AllocationId=alid)
+                          print(f'Released orphan EIP {alid} (stack={stack})')
+                      except Exception as e:
+                          print(f'release {alid} failed: {e}')
+          def delete_orphan_enis(stack):
+              # Managed ENIs (DeviceIndex=1 on each NAT instance, created by the
+              # ENI Manager Lambda). When ASG terminates an instance, AWS detaches
+              # the ENI but does not delete it (no DeleteOnTermination). The
+              # ENI Manager terminate hook does the delete, but if it errors or
+              # times out, the ENI lingers. SG deletion then fails ("dependent
+              # object"). Force-cleanup here on stack delete.
+              enis = ec2.describe_network_interfaces(Filters=[
+                  {'Name': 'tag:metaphor:managed', 'Values': ['true']},
+                  {'Name': 'tag:metaphor:stack-name', 'Values': [stack]},
+              ])['NetworkInterfaces']
+              for n in enis:
+                  ni = n['NetworkInterfaceId']
+                  att = n.get('Attachment')
+                  if att and att.get('AttachmentId'):
+                      try:
+                          ec2.detach_network_interface(
+                              AttachmentId=att['AttachmentId'], Force=True)
+                          print(f'Detached {ni}')
+                      except Exception as e:
+                          print(f'detach {ni} failed: {e}')
+                      # Wait up to 60s for status=available.
+                      for _ in range(30):
+                          try:
+                              s = ec2.describe_network_interfaces(
+                                  NetworkInterfaceIds=[ni])['NetworkInterfaces'][0]
+                              if s['Status'] == 'available':
+                                  break
+                          except Exception:
+                              break
+                          time.sleep(2)
+                  try:
+                      ec2.delete_network_interface(NetworkInterfaceId=ni)
+                      print(f'Deleted orphan ENI {ni} (stack={stack})')
+                  except Exception as e:
+                      print(f'delete {ni} failed: {e}')
+          def handler(event, context):
+              try:
+                  if event['RequestType'] == 'Delete':
+                      stack = event['ResourceProperties']['StackName']
+                      release_orphan_eips(stack)
+                      delete_orphan_enis(stack)
+                  cfn_send(event, context, 'SUCCESS')
+              except Exception as e:
+                  print(f'EipCleanup handler error: {e}')
+                  cfn_send(event, context, 'SUCCESS')
+
+  EipCleanup:
+    Type: Custom::EipCleanup
+    Properties:
+      ServiceToken: !GetAtt EipCleanupFunction.Arn
+      StackName: !Ref AWS::StackName
+
+  # ---------------------------------------------------------------------------
+  # Launch Template
+  # ---------------------------------------------------------------------------
+  GatewayLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-lt'
+      LaunchTemplateData:
+        # A literal resolve:ssm string (no {{ }}): EC2, not CloudFormation,
+        # resolves it at each instance launch/refresh, so 'latest' tracks the
+        # newest published Marketplace AMI and a pinned version stays stable.
+        ImageId: !Sub 'resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}'
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt GatewayInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref GeneveSecurityGroup
+        MetadataOptions:
+          # The gateway reads instance metadata; require IMDSv2. Hop limit 2
+          # so containers and forwarded paths can still reach IMDS.
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          HttpEndpoint: enabled
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-nat'
+        # User data is the gateway's environment file (KEY=VALUE lines).
+        # GENEVE enables GWLB mode; gossip replicates GWLB flow-cookie state
+        # between peers so replacement instances keep existing flows alive.
+        UserData:
+          Fn::Base64: !Sub |
+            GENEVE_ENABLED=true
+            GENEVE_PORT=6081
+            FLOW_GOSSIP_ENABLED=true
+            FLOW_GOSSIP_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
+
+  # ---------------------------------------------------------------------------
+  # Auto Scaling Group
+  # ---------------------------------------------------------------------------
+  GatewayAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # Ordering that matters:
+    # - ENIEventRule + ENILambdaEventPermission: the EventBridge wiring must
+    #   exist before the first instance launches, otherwise the launch
+    #   lifecycle hook fires with no listener and (DefaultResult ABANDON)
+    #   every instance is abandoned after the heartbeat timeout.
+    # - EipCleanup: created before the ASG, so on stack delete it runs AFTER
+    #   the instances terminate and can sweep leaked EIPs/ENIs that would
+    #   otherwise block security group deletion.
+    # Private routing converges independently of instance launch, so the
+    # per-AZ routes are not listed here (their logical IDs are loop-generated).
+    DependsOn:
+      - ENIEventRule
+      - ENILambdaEventPermission
+      - EipCleanup
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT10M
+        WaitOnResourceSignals: false
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-asg'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref GatewayLaunchTemplate
+        Version: !GetAtt GatewayLaunchTemplate.LatestVersionNumber
+      VPCZoneIdentifier:
+        Ref: EndpointSubnetIds
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      TargetGroupARNs:
+        - !Ref GWLBTargetGroup
+      # GWLB target health drives instance health; 600s grace covers ENI
+      # attach + gateway boot + health-check thresholds.
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      LifecycleHookSpecificationList:
+        # ABANDON on launch: if the ENI Manager never completes the hook, the
+        # instance is discarded rather than going in-service without a public
+        # ENI (it could pass health checks but have no internet path).
+        - LifecycleHookName: !Sub '${AWS::StackName}-launch-hook'
+          LifecycleTransition: autoscaling:EC2_INSTANCE_LAUNCHING
+          HeartbeatTimeout: 300
+          DefaultResult: ABANDON
+        # CONTINUE on terminate: termination proceeds even if cleanup fails
+        # (EipCleanup sweeps leftovers at stack delete).
+        - LifecycleHookName: !Sub '${AWS::StackName}-terminate-hook'
+          LifecycleTransition: autoscaling:EC2_INSTANCE_TERMINATING
+          HeartbeatTimeout: 300
+          DefaultResult: CONTINUE
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat'
+          PropagateAtLaunch: false
+
+  # ---------------------------------------------------------------------------
+  # ENI Manager Lambda
+  #
+  # Attaches a public ENI + EIP to each NAT instance on launch (dual-ENI is
+  # required because single-ENI mode causes a health check deadlock with GWLB:
+  # the instance's only egress path would be through the GWLB it must first
+  # pass health checks behind). Uses user-provided EIPs when available,
+  # otherwise allocates new ones. Cleans up ENIs and auto-allocated EIPs on
+  # terminate; user-provided EIPs are disassociated but not released.
+  # ---------------------------------------------------------------------------
+  ENILambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-eni-manager:*'
+        - PolicyName: ManageENIs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:AttachNetworkInterface
+                  - ec2:DetachNetworkInterface
+                  - ec2:ModifyNetworkInterfaceAttribute
+                  - ec2:DescribeInstances
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeAddresses
+                  - ec2:AllocateAddress
+                  - ec2:ReleaseAddress
+                  - ec2:AssociateAddress
+                  - ec2:DisassociateAddress
+                  - ec2:CreateTags
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - autoscaling:CompleteLifecycleAction
+                  - autoscaling:DescribeAutoScalingGroups
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - elasticloadbalancing:DeregisterTargets
+                  - elasticloadbalancing:DescribeTargetHealth
+                Resource: '*'
+
+  ENILambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-eni-manager'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 600
+      Role: !GetAtt ENILambdaRole.Arn
+      Environment:
+        Variables:
+          PUBLIC_SUBNETS: !Join [',', !Ref PublicSubnets]
+          PUBLIC_SECURITY_GROUP: !Ref PublicEniSecurityGroup
+          STACK_NAME: !Ref AWS::StackName
+          EIP_ALLOCATION_IDS: !Ref EipAllocationIds
+          EIPS_PER_AZ: !Ref EipsPerAz
+          TARGET_GROUP_ARN: !Ref GWLBTargetGroup
+          ASG_NAME: !Sub '${AWS::StackName}-asg'
+      Code:
+        ZipFile: |
+          # ENI Manager Lambda - unified EipsPerAz pool model.
+          #
+          # EipsPerAz controls the egress IP contract:
+          #   0   : pure ephemeral. Every instance auto-allocates a fresh EIP at
+          #         launch, released at terminate. No stable egress IPs.
+          #   1   : 1-slot pool per AZ. New instance during refresh allocates a
+          #         transient EIP (pool exhausted by old). When old terminates,
+          #         migrate_pool_on_terminate atomically moves the slot to the
+          #         successor and releases the transient. Egress IP briefly flaps
+          #         to the transient during refresh, returns to slot post-refresh.
+          #   >=2 : N-slot pool per AZ (blue/green). New instance claims the
+          #         currently-free slot. Old keeps its slot until terminate, then
+          #         releases back to pool. No transient EIPs allocated. Egress IP
+          #         is always one of the configured pool EIPs.
+          #
+          # USER_EIPS is the flat list from EIP_ALLOCATION_IDS, partitioned by
+          # PublicSubnets order: first EIPS_PER_AZ go to subnet 0, next EIPS_PER_AZ
+          # to subnet 1, etc.
+          import boto3, os, time
+          ec2 = boto3.client('ec2')
+          asg_client = boto3.client('autoscaling')
+          elb_client = boto3.client('elbv2')
+          PUB_SUBS = os.environ['PUBLIC_SUBNETS'].split(',')
+          PUB_SG = os.environ['PUBLIC_SECURITY_GROUP']
+          STACK = os.environ['STACK_NAME']
+          ASG_NAME = os.environ.get('ASG_NAME', f'{STACK}-asg')
+          EIPS_PER_AZ = int(os.environ.get('EIPS_PER_AZ', '0'))
+          _raw_eips = os.environ.get('EIP_ALLOCATION_IDS', '')
+          USER_EIPS = [e.strip() for e in _raw_eips.split(',') if e.strip()] if _raw_eips else []
+          AZ_MAP = None
+
+          def get_az_map():
+            global AZ_MAP
+            if AZ_MAP is None:
+              subs = ec2.describe_subnets(SubnetIds=PUB_SUBS)['Subnets']
+              subs_sorted = sorted(subs, key=lambda s: PUB_SUBS.index(s['SubnetId']))
+              AZ_MAP = {}
+              for i, s in enumerate(subs_sorted):
+                start = i * EIPS_PER_AZ
+                pool = USER_EIPS[start:start + EIPS_PER_AZ] if EIPS_PER_AZ > 0 else []
+                AZ_MAP[s['AvailabilityZone']] = {'subnet': s['SubnetId'], 'pool': pool}
+            return AZ_MAP
+
+          def make_tags(iid):
+            return [
+              {'Key': 'Name', 'Value': f'{STACK}-nat-public-{iid}'},
+              {'Key': 'metaphor:managed', 'Value': 'true'},
+              {'Key': 'metaphor:instance', 'Value': iid},
+              {'Key': 'metaphor:stack-name', 'Value': STACK},
+            ]
+
+          def create_and_attach_eni(iid, ps, tags):
+            eni = ec2.create_network_interface(
+              SubnetId=ps, Groups=[PUB_SG],
+              Description=f'Metaphor Gateway public ENI - {iid}',
+              TagSpecifications=[{'ResourceType': 'network-interface', 'Tags': tags}])
+            ni = eni['NetworkInterface']['NetworkInterfaceId']
+            ec2.modify_network_interface_attribute(NetworkInterfaceId=ni, SourceDestCheck={'Value': False})
+            ec2.attach_network_interface(NetworkInterfaceId=ni, InstanceId=iid, DeviceIndex=1)
+            for _ in range(30):
+              st = ec2.describe_network_interfaces(NetworkInterfaceIds=[ni])['NetworkInterfaces'][0]
+              if st.get('Attachment', {}).get('Status') == 'attached':
+                break
+              time.sleep(1)
+            pri = ec2.describe_network_interfaces(Filters=[
+              {'Name': 'attachment.instance-id', 'Values': [iid]},
+              {'Name': 'attachment.device-index', 'Values': ['0']}])
+            for p in pri['NetworkInterfaces']:
+              ec2.modify_network_interface_attribute(
+                NetworkInterfaceId=p['NetworkInterfaceId'], SourceDestCheck={'Value': False})
+            return ni
+
+          def find_free_pool_eip(pool):
+            """Return AllocationId of the first unassociated EIP in pool, else None."""
+            if not pool:
+              return None
+            try:
+              addrs = ec2.describe_addresses(AllocationIds=pool)['Addresses']
+            except Exception as e:
+              print(f'describe_addresses pool={pool} failed: {e}')
+              return None
+            for a in addrs:
+              if not a.get('AssociationId'):
+                return a['AllocationId']
+            return None
+
+          def allocate_transient(iid, az):
+            """Auto-allocated EIP; released when this instance terminates."""
+            tags = make_tags(iid) + [
+              {'Key': 'metaphor:auto-allocated', 'Value': 'true'},
+              {'Key': 'metaphor:role', 'Value': 'transient'},
+              {'Key': 'metaphor:az-slot', 'Value': az},
+            ]
+            eip = ec2.allocate_address(Domain='vpc',
+              TagSpecifications=[{'ResourceType': 'elastic-ip', 'Tags': tags}])
+            print(f'Allocated transient EIP {eip["AllocationId"]} for {iid} in {az}')
+            return eip['AllocationId']
+
+          def launch(iid):
+            r = ec2.describe_instances(InstanceIds=[iid])
+            az = r['Reservations'][0]['Instances'][0]['Placement']['AvailabilityZone']
+            m = get_az_map()
+            if az not in m:
+              raise Exception(f'No public subnet in AZ {az}')
+            ps = m[az]['subnet']
+            pool = m[az]['pool']
+            tags = make_tags(iid)
+            ni = create_and_attach_eni(iid, ps, tags)
+            try:
+              alloc_id = find_free_pool_eip(pool)
+              if alloc_id:
+                print(f'Claiming pool EIP {alloc_id} for {iid} in {az}')
+                ec2.associate_address(
+                  AllocationId=alloc_id, NetworkInterfaceId=ni, AllowReassociation=True)
+              else:
+                if pool:
+                  print(f'Pool in {az} exhausted ({len(pool)} EIP(s) all associated); allocating transient for {iid}')
+                else:
+                  print(f'No pool configured for {az} (EipsPerAz=0); allocating per-instance EIP for {iid}')
+                alloc_id = allocate_transient(iid, az)
+                ec2.associate_address(AllocationId=alloc_id, NetworkInterfaceId=ni)
+              print(f'Launch complete for {iid} in {az} with EIP {alloc_id}')
+            except Exception as e:
+              print(f'Cleanup after error: {e}')
+              try:
+                ec2.delete_network_interface(NetworkInterfaceId=ni)
+              except:
+                pass
+              raise
+
+          def find_successor(terminating_iid, az):
+            """Find another in-service Healthy NAT instance in the same AZ."""
+            try:
+              g = asg_client.describe_auto_scaling_groups(AutoScalingGroupNames=[ASG_NAME])['AutoScalingGroups'][0]
+            except Exception as e:
+              print(f'describe_auto_scaling_groups failed: {e}')
+              return None
+            for i in g.get('Instances', []):
+              if (i['InstanceId'] != terminating_iid and
+                  i.get('AvailabilityZone') == az and
+                  i.get('LifecycleState') == 'InService' and
+                  i.get('HealthStatus') == 'Healthy'):
+                return i['InstanceId']
+            return None
+
+          def get_managed_eni(iid):
+            enis = ec2.describe_network_interfaces(Filters=[
+              {'Name': 'tag:metaphor:managed', 'Values': ['true']},
+              {'Name': 'tag:metaphor:instance', 'Values': [iid]}])['NetworkInterfaces']
+            return enis[0] if enis else None
+
+          def migrate_pool_on_terminate(iid):
+            """EipsPerAz=1 only: move the pool EIP from this terminating instance
+            to the same-AZ successor (which currently holds a transient EIP)
+            so the AZ's stable IP returns post-refresh. For EipsPerAz=0 there's
+            no pool to move. For EipsPerAz>=2 the successor already holds a
+            different pool EIP and the terminating instance's pool EIP just
+            returns to the pool via the normal disassociate-but-don't-release
+            path in terminate().
+            """
+            if EIPS_PER_AZ != 1:
+              return
+            try:
+              inst = ec2.describe_instances(InstanceIds=[iid])['Reservations'][0]['Instances'][0]
+            except Exception as e:
+              print(f'describe_instances({iid}) failed: {e}')
+              return
+            az = inst['Placement']['AvailabilityZone']
+            pool = get_az_map().get(az, {}).get('pool', [])
+            if not pool:
+              return
+            slot = pool[0]
+            try:
+              slot_addr = ec2.describe_addresses(AllocationIds=[slot])['Addresses'][0]
+            except Exception as e:
+              print(f'describe_addresses({slot}) failed: {e}')
+              return
+            if slot_addr.get('InstanceId') != iid:
+              return
+            successor_iid = find_successor(iid, az)
+            if not successor_iid:
+              print(f'No same-AZ successor for {iid}; pool EIP {slot} will return to pool unowned')
+              return
+            succ_eni = get_managed_eni(successor_iid)
+            if not succ_eni:
+              print(f'Successor {successor_iid} has no managed ENI; cannot migrate')
+              return
+            succ_eni_id = succ_eni['NetworkInterfaceId']
+            succ_alloc_before = succ_eni.get('Association', {}).get('AllocationId')
+            tg = os.environ.get('TARGET_GROUP_ARN', '')
+            if tg:
+              try:
+                elb_client.deregister_targets(TargetGroupArn=tg, Targets=[{'Id': iid, 'Port': 6081}])
+                print(f'Deregistered {iid} from {tg}')
+              except Exception as e:
+                print(f'deregister_targets failed: {e}')
+            try:
+              ec2.associate_address(
+                AllocationId=slot, NetworkInterfaceId=succ_eni_id,
+                AllowReassociation=True)
+              print(f'Migrated pool EIP {slot} from {iid} to {successor_iid} ENI {succ_eni_id}')
+            except Exception as e:
+              print(f'associate_address slot->successor failed: {e}')
+              return
+            if succ_alloc_before and succ_alloc_before != slot:
+              try:
+                a = ec2.describe_addresses(AllocationIds=[succ_alloc_before])['Addresses'][0]
+                tag_dict = {t['Key']: t['Value'] for t in a.get('Tags', [])}
+                if tag_dict.get('metaphor:auto-allocated') == 'true':
+                  ec2.release_address(AllocationId=succ_alloc_before)
+                  print(f'Released successor transient EIP {succ_alloc_before}')
+              except Exception as e:
+                print(f'release transient {succ_alloc_before} failed: {e}')
+
+          def terminate(iid):
+            try:
+              migrate_pool_on_terminate(iid)
+            except Exception as e:
+              print(f'migrate_pool_on_terminate({iid}) failed: {e}')
+            enis = ec2.describe_network_interfaces(Filters=[
+              {'Name': 'tag:metaphor:managed', 'Values': ['true']},
+              {'Name': 'tag:metaphor:instance', 'Values': [iid]}])
+            for n in enis['NetworkInterfaces']:
+              ni = n['NetworkInterfaceId']
+              if n.get('Association'):
+                aid = n['Association'].get('AssociationId')
+                alid = n['Association'].get('AllocationId')
+                if aid:
+                  try:
+                    ec2.disassociate_address(AssociationId=aid)
+                  except Exception as e:
+                    print(f'disassociate {aid} failed: {e}')
+                  if alid:
+                    try:
+                      addr = ec2.describe_addresses(AllocationIds=[alid])['Addresses'][0]
+                      tag_dict = {t['Key']: t['Value'] for t in addr.get('Tags', [])}
+                      if tag_dict.get('metaphor:auto-allocated') == 'true':
+                        ec2.release_address(AllocationId=alid)
+                        print(f'Released auto-allocated EIP {alid}')
+                      else:
+                        print(f'Returned pool EIP {alid} to pool (kept allocated)')
+                    except Exception as e:
+                      print(f'Could not inspect/release EIP {alid}: {e}')
+              if n.get('Attachment'):
+                try:
+                  ec2.detach_network_interface(
+                    AttachmentId=n['Attachment']['AttachmentId'], Force=True)
+                  for _ in range(30):
+                    s = ec2.describe_network_interfaces(NetworkInterfaceIds=[ni])['NetworkInterfaces'][0]
+                    if s['Status'] == 'available':
+                      break
+                    time.sleep(1)
+                except:
+                  pass
+              try:
+                ec2.delete_network_interface(NetworkInterfaceId=ni)
+              except:
+                pass
+              print(f'Cleaned up ENI {ni} for {iid}')
+
+          def handler(event, ctx):
+            d = event['detail']
+            iid = d['EC2InstanceId']
+            hook = d['LifecycleHookName']
+            asg = d['AutoScalingGroupName']
+            try:
+              if 'LAUNCHING' in d['LifecycleTransition']:
+                launch(iid)
+              else:
+                terminate(iid)
+            except Exception as e:
+              print(f'Error: {e}')
+            finally:
+              asg_client.complete_lifecycle_action(
+                LifecycleHookName=hook, AutoScalingGroupName=asg,
+                InstanceId=iid, LifecycleActionResult='CONTINUE')
+
+  ENILambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-eni-manager'
+      RetentionInDays: 7
+
+  # The ASG name is matched as a string (not a Ref) to avoid a circular
+  # dependency: the ASG depends on this rule existing before launch.
+  ENIEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-eni-lifecycle'
+      EventPattern:
+        source:
+          - aws.autoscaling
+        detail-type:
+          - EC2 Instance-launch Lifecycle Action
+          - EC2 Instance-terminate Lifecycle Action
+        detail:
+          AutoScalingGroupName:
+            - !Sub '${AWS::StackName}-asg'
+      Targets:
+        - Arn: !GetAtt ENILambdaFunction.Arn
+          Id: ENIManager
+
+  ENILambdaEventPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ENILambdaFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ENIEventRule.Arn
+
+Outputs:
+  GatewayLoadBalancerArn:
+    Description: Gateway Load Balancer ARN
+    Value: !Ref GatewayLoadBalancer
+
+  GWLBEndpointServiceName:
+    Description: GWLB Endpoint Service Name (for creating additional endpoints)
+    Value: !Sub 'com.amazonaws.vpce.${AWS::Region}.${GWLBEndpointService}'
+
+  GWLBTargetGroupArn:
+    Description: GWLB Target Group ARN (for monitoring target health)
+    Value: !Ref GWLBTargetGroup
+
+  AutoScalingGroupName:
+    Description: Auto Scaling group managing NAT instances
+    Value: !Ref GatewayAutoScalingGroup

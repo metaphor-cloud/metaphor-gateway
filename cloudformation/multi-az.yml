@@ -1,0 +1,242 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::LanguageExtensions
+Description: >-
+  Metaphor Gateway (Multi-AZ NAT) - One eBPF NAT instance per availability
+  zone, for any number of AZs, without a Gateway Load Balancer. Each private
+  route table sends 0.0.0.0/0 to the NAT instance in the same AZ, so traffic
+  stays zonal: no cross-AZ data charges and an AZ failure only affects that AZ.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network Configuration
+        Parameters:
+          - VpcId
+          - VpcCidr
+      - Label:
+          default: Per-AZ Layout (parallel lists, one entry per AZ)
+        Parameters:
+          - AvailabilityZoneIndexes
+          - PublicSubnetIds
+          - PrivateRouteTableIds
+      - Label:
+          default: Instance Configuration
+        Parameters:
+          - GatewayVersion
+          - InstanceType
+          - AssociateEips
+    ParameterLabels:
+      VpcId:
+        default: VPC
+      VpcCidr:
+        default: VPC CIDR Block
+      AvailabilityZoneIndexes:
+        default: AZ index list (0,1 for two AZs)
+      PublicSubnetIds:
+        default: Public Subnet IDs (one per AZ)
+      PrivateRouteTableIds:
+        default: Private Route Table IDs (one per AZ)
+      GatewayVersion:
+        default: Metaphor Gateway Version
+      InstanceType:
+        default: NAT Instance Type
+      AssociateEips:
+        default: Associate Elastic IPs
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC where the NAT instances will be deployed.
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block of your VPC (e.g. 10.0.0.0/16). Used for security group rules.
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
+    ConstraintDescription: Must be a valid CIDR block (e.g. 10.0.0.0/16).
+
+  AvailabilityZoneIndexes:
+    Type: CommaDelimitedList
+    Default: '0,1'
+    Description: >-
+      Zero-based index for each AZ you are deploying into: 0,1 for two AZs;
+      0,1,2 for three; and so on. This drives how many NAT instances are
+      created and selects the matching entry (by position) from PublicSubnetIds
+      and PrivateRouteTableIds. Its length must equal those two lists.
+
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Public subnet IDs, one per AZ, in the same order as
+      AvailabilityZoneIndexes. Each must have an internet gateway route; the
+      AZ's NAT instance launches in it.
+
+  PrivateRouteTableIds:
+    Type: CommaDelimitedList
+    Description: >-
+      Private route table IDs, one per AZ, in the same order. Each receives a
+      0.0.0.0/0 route to the NAT instance in the same AZ.
+
+  GatewayVersion:
+    Type: String
+    Default: latest
+    Description: >-
+      Metaphor Gateway version to deploy. Use 'latest' to track the newest
+      published Marketplace AMI, or pin a specific version (e.g. 1.4.0).
+    AllowedPattern: '^(latest|[0-9A-Za-z][0-9A-Za-z._-]*)$'
+    ConstraintDescription: Must be 'latest' or a published version label (e.g. 1.4.0).
+
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues:
+      - t4g.nano
+      - t4g.micro
+      - t4g.small
+      - t4g.medium
+      - t4g.large
+      - c6g.medium
+      - c6g.large
+      - c6g.xlarge
+      - c7g.medium
+      - c7g.large
+      - c7g.xlarge
+    Description: >-
+      EC2 instance type (ARM64/Graviton).
+      t4g.small handles most workloads; t4g.medium for up to 9.5 Gbps.
+
+  AssociateEips:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Allocate and associate a new Elastic IP with each NAT instance.
+      Recommended: gives each AZ a stable egress IP that survives instance
+      stop/start. Set to false to use the subnets' auto-assigned public IPs.
+
+Conditions:
+  WantEips:
+    Fn::Equals:
+      - Ref: AssociateEips
+      - 'true'
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Security Group (shared by all NAT instances)
+  # ---------------------------------------------------------------------------
+  NATSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription:
+        Fn::Sub: '${AWS::StackName} - NAT instances'
+      VpcId:
+        Ref: VpcId
+      SecurityGroupIngress:
+        # NAT forwards arbitrary protocols, so the instance must accept all
+        # traffic originating inside the VPC.
+        - IpProtocol: '-1'
+          CidrIp:
+            Ref: VpcCidr
+          Description: All traffic from VPC (for NAT forwarding)
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Internet egress for NAT traffic
+      Tags:
+        - Key: Name
+          Value:
+            Fn::Sub: '${AWS::StackName}-nat-sg'
+
+  # ---------------------------------------------------------------------------
+  # Per-AZ NAT instance, Elastic IP, and zonal default route.
+  #
+  # Fn::ForEach (the AWS::LanguageExtensions transform) expands one set of
+  # resources per entry in AvailabilityZoneIndexes. The loop variable Idx is the
+  # 0-based position, so Fn::Select picks each AZ's subnet and route table from
+  # the parallel lists, and Fn::Sub builds the logical IDs used to cross-link
+  # the EIP association and route back to the instance.
+  # ---------------------------------------------------------------------------
+  Fn::ForEach::Azs:
+    - Idx
+    - Ref: AvailabilityZoneIndexes
+    - 'NATInstance${Idx}':
+        Type: AWS::EC2::Instance
+        Metadata:
+          # SubnetId is selected from a list, which cfn-lint cannot resolve to a
+          # literal to match the subnet-id pattern. It is a real subnet ID at
+          # deploy time.
+          cfn-lint:
+            config:
+              ignore_checks:
+                - E1154
+                - E1155
+        Properties:
+          # Resolved from the public Marketplace SSM parameter at deploy time,
+          # so no AMI IDs are hardcoded.
+          ImageId:
+            Fn::Sub: '{{resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}}}'
+          InstanceType:
+            Ref: InstanceType
+          SubnetId: !Select [!Ref Idx, !Ref PublicSubnetIds]
+          SecurityGroupIds:
+            - Ref: NATSecurityGroup
+          # Required for any NAT instance: EC2 drops traffic not addressed to
+          # the instance itself unless this check is disabled.
+          SourceDestCheck: false
+          MetadataOptions:
+            # IMDSv2 only; hop limit 2 lets the gateway's network stack reach IMDS.
+            HttpTokens: required
+            HttpPutResponseHopLimit: 2
+            HttpEndpoint: enabled
+          # User data is consumed by the AMI as an env file (KEY=VALUE lines).
+          # Plain NAT mode: GENEVE stays off, everything else is auto-detected.
+          UserData:
+            Fn::Base64: |
+              GENEVE_ENABLED=false
+          Tags:
+            - Key: Name
+              Value:
+                Fn::Sub: '${AWS::StackName}-nat-${Idx}'
+      'EIP${Idx}':
+        Type: AWS::EC2::EIP
+        Condition: WantEips
+        Properties:
+          Domain: vpc
+          Tags:
+            - Key: Name
+              Value:
+                Fn::Sub: '${AWS::StackName}-nat-eip-${Idx}'
+      'EIPAssociation${Idx}':
+        Type: AWS::EC2::EIPAssociation
+        Condition: WantEips
+        Properties:
+          AllocationId:
+            Fn::GetAtt:
+              - Fn::Sub: 'EIP${Idx}'
+              - AllocationId
+          InstanceId:
+            Ref:
+              Fn::Sub: 'NATInstance${Idx}'
+      'PrivateRoute${Idx}':
+        Type: AWS::EC2::Route
+        Properties:
+          RouteTableId: !Select [!Ref Idx, !Ref PrivateRouteTableIds]
+          DestinationCidrBlock: 0.0.0.0/0
+          # Same-AZ route keeps the data path zonal.
+          InstanceId:
+            Ref:
+              Fn::Sub: 'NATInstance${Idx}'
+
+Outputs:
+  # One instance-ID output per AZ.
+  Fn::ForEach::InstanceOutputs:
+    - Idx
+    - Ref: AvailabilityZoneIndexes
+    - 'NATInstanceId${Idx}':
+        Description:
+          Fn::Sub: 'NAT instance ID for AZ index ${Idx}'
+        Value:
+          Ref:
+            Fn::Sub: 'NATInstance${Idx}'

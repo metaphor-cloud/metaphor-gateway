@@ -1,0 +1,17 @@
+# Copy to terraform.tfvars and fill in your values.
+
+region   = "us-east-1"
+name     = "metaphor-nat"
+vpc_id   = "vpc-0123456789abcdef0"
+vpc_cidr = "10.0.0.0/16"
+
+public_subnet_id = "subnet-0123456789abcdef0"
+
+private_route_table_ids = [
+  "rtb-0123456789abcdef0",
+]
+
+# Bring your own Elastic IP: set the allocation ID of an EIP you already
+# own and the module associates it instead of creating a new one. The EIP
+# survives a destroy because Terraform never owned the allocation.
+# eip_allocation_id = "eipalloc-0123456789abcdef0"
