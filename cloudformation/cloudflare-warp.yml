@@ -1,0 +1,306 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::LanguageExtensions
+Description: >-
+  Metaphor Gateway (Cloudflare WARP egress) - A single eBPF NAT instance that
+  egresses through a Cloudflare Connector (WARP) tunnel instead of straight to
+  the internet gateway. The Connector token is read at boot from an SSM
+  SecureString parameter you create beforehand. Routes traffic from any number
+  of private route tables.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network Configuration
+        Parameters:
+          - VpcId
+          - VpcCidr
+          - PublicSubnetId
+      - Label:
+          default: Private Subnet Routing
+        Parameters:
+          - PrivateRouteTableIds
+      - Label:
+          default: Cloudflare Connector
+        Parameters:
+          - WarpTokenSsmParameter
+      - Label:
+          default: Elastic IP
+        Parameters:
+          - AssociateEip
+          - EipAllocationId
+      - Label:
+          default: Instance Configuration
+        Parameters:
+          - GatewayVersion
+          - InstanceType
+    ParameterLabels:
+      VpcId:
+        default: VPC
+      VpcCidr:
+        default: VPC CIDR Block
+      PublicSubnetId:
+        default: Public Subnet for NAT Instance
+      PrivateRouteTableIds:
+        default: Private Route Table IDs
+      WarpTokenSsmParameter:
+        default: SSM SecureString parameter holding the Connector token
+      AssociateEip:
+        default: Associate Elastic IP
+      EipAllocationId:
+        default: Existing EIP Allocation ID (optional)
+      GatewayVersion:
+        default: Metaphor Gateway Version
+      InstanceType:
+        default: NAT Instance Type
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC where the NAT instance will be deployed.
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block of your VPC (e.g. 10.0.0.0/16). Used for security group rules.
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
+    ConstraintDescription: Must be a valid CIDR block (e.g. 10.0.0.0/16).
+
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      Public subnet with an internet gateway route. The NAT instance launches
+      here with source/dest check disabled. An internet path is still required:
+      the instance fetches its token from SSM and reaches Cloudflare's edge
+      before the tunnel comes up.
+
+  PrivateRouteTableIds:
+    Type: CommaDelimitedList
+    Description: >-
+      Route table IDs of the private subnets that should egress through the NAT
+      instance. A 0.0.0.0/0 route to the instance is added to each one. Provide
+      any number of them, comma-separated (e.g. rtb-abc123,rtb-def456).
+
+  WarpTokenSsmParameter:
+    Type: String
+    Description: >-
+      Name of an SSM SecureString parameter that holds your Cloudflare
+      Connector token, including the leading slash (e.g.
+      /metaphor-gateway/warp-token). Create it first, for example:
+      aws ssm put-parameter --type SecureString --name /metaphor-gateway/warp-token --value <token>.
+      The instance reads it at boot with decryption and registers the Connector.
+    AllowedPattern: '/[A-Za-z0-9_.\-/]+'
+    ConstraintDescription: Must be an SSM parameter name starting with a slash.
+
+  GatewayVersion:
+    Type: String
+    Default: latest
+    Description: >-
+      Metaphor Gateway version to deploy. Use 'latest' for the newest published
+      AMI, or pin a published version (e.g. 1.4.0) for repeatable deployments.
+    AllowedPattern: '^(latest|[0-9A-Za-z][0-9A-Za-z._-]*)$'
+    ConstraintDescription: Must be 'latest' or a published version label (e.g. 1.4.0).
+
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues:
+      - t4g.nano
+      - t4g.micro
+      - t4g.small
+      - t4g.medium
+      - t4g.large
+      - c6g.medium
+      - c6g.large
+      - c6g.xlarge
+      - c7g.medium
+      - c7g.large
+      - c7g.xlarge
+    Description: >-
+      EC2 instance type (ARM64/Graviton).
+      t4g.small handles most workloads; t4g.medium for up to 9.5 Gbps.
+
+  AssociateEip:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Associate an Elastic IP with the NAT instance. With WARP egress the public
+      IP is only used for management traffic and reaching Cloudflare's edge;
+      user traffic exits through the tunnel. Set to false to use the subnet's
+      auto-assigned public IP.
+
+  EipAllocationId:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional existing Elastic IP allocation ID (e.g. eipalloc-abc123).
+      Leave empty to allocate a new EIP. Ignored if AssociateEip is false.
+    AllowedPattern: '(eipalloc-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid EIP allocation ID or empty.
+
+Conditions:
+  WantEip: !Equals [!Ref AssociateEip, 'true']
+  CreateEip: !And
+    - !Condition WantEip
+    - !Equals [!Ref EipAllocationId, '']
+  UseExistingEip: !And
+    - !Condition WantEip
+    - !Not [!Equals [!Ref EipAllocationId, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Security Group
+  # ---------------------------------------------------------------------------
+  NATSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${AWS::StackName} - NAT instance'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # The instance forwards traffic for the whole VPC, so it must accept
+        # any protocol from any VPC address.
+        - IpProtocol: '-1'
+          CidrIp: !Ref VpcCidr
+          Description: All traffic from VPC (for NAT forwarding)
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Egress for NAT traffic, SSM, and the Cloudflare tunnel
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-sg'
+
+  # ---------------------------------------------------------------------------
+  # Instance role: read the Connector token from SSM.
+  #
+  # The boot script runs `aws ssm get-parameter --with-decryption`, so the
+  # instance needs ssm:GetParameter on the token parameter plus kms:Decrypt for
+  # the SecureString. kms:Decrypt is constrained to the SSM service, which
+  # covers the default SSM key (alias/aws/ssm). If you encrypted the parameter
+  # with a customer-managed key, allow that key ARN instead.
+  # ---------------------------------------------------------------------------
+  NATInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadWarpToken
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${WarpTokenSsmParameter}'
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+
+  NATInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref NATInstanceRole
+
+  # ---------------------------------------------------------------------------
+  # NAT Instance
+  # ---------------------------------------------------------------------------
+  NATInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      # Resolved by CloudFormation from the public AWS Marketplace SSM
+      # parameter at deploy time, so no AMI ID needs to be hardcoded.
+      ImageId: !Sub '{{resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}}}'
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref PublicSubnetId
+      SecurityGroupIds:
+        - !Ref NATSecurityGroup
+      IamInstanceProfile: !Ref NATInstanceProfile
+      # Required for NAT: the instance forwards packets it is neither the
+      # source nor the destination of.
+      SourceDestCheck: false
+      MetadataOptions:
+        # Enforce IMDSv2. Hop limit 2 keeps IMDS reachable through the
+        # gateway's forwarding path.
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+        HttpEndpoint: enabled
+      # The AMI consumes user data as a KEY=VALUE environment file. WARP_TOKEN_SSM
+      # names the SecureString to read at boot; the boot script registers the
+      # Cloudflare Connector and routes egress through it (RFC1918 and
+      # link-local stay local, so VPC, IMDS and SSM management still work).
+      UserData:
+        Fn::Base64: !Sub |
+          GENEVE_ENABLED=false
+          WARP_TOKEN_SSM=${WarpTokenSsmParameter}
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat'
+
+  # ---------------------------------------------------------------------------
+  # Elastic IP (optional)
+  # ---------------------------------------------------------------------------
+  NewEIP:
+    Type: AWS::EC2::EIP
+    Condition: CreateEip
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-eip'
+
+  EIPAssociationNew:
+    Type: AWS::EC2::EIPAssociation
+    Condition: CreateEip
+    Properties:
+      AllocationId: !GetAtt NewEIP.AllocationId
+      InstanceId: !Ref NATInstance
+
+  EIPAssociationExisting:
+    Type: AWS::EC2::EIPAssociation
+    Condition: UseExistingEip
+    Properties:
+      AllocationId: !Ref EipAllocationId
+      InstanceId: !Ref NATInstance
+
+  # ---------------------------------------------------------------------------
+  # Default route in each private route table (one per ID, any number)
+  # ---------------------------------------------------------------------------
+  Fn::ForEach::PrivateRoutes:
+    - Rtb
+    - Ref: PrivateRouteTableIds
+    - 'PrivateRoute&{Rtb}':
+        Type: AWS::EC2::Route
+        Properties:
+          RouteTableId: !Ref Rtb
+          DestinationCidrBlock: 0.0.0.0/0
+          InstanceId: !Ref NATInstance
+
+Outputs:
+  NATInstanceId:
+    Description: NAT instance ID
+    Value: !Ref NATInstance
+
+  NATInstancePrivateIp:
+    Description: NAT instance private IP
+    Value: !GetAtt NATInstance.PrivateIp
+
+  NATInstancePublicIp:
+    Condition: WantEip
+    Description: NAT instance Elastic IP (management / Cloudflare edge reachability)
+    Value: !If
+      - CreateEip
+      - !Ref NewEIP
+      - !Ref EipAllocationId

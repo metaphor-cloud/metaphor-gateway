@@ -65,3 +65,9 @@ variable "eip_allocation_id" {
   type        = string
   default     = null
 }
+
+variable "warp_token_ssm_parameter" {
+  description = "Name of an SSM SecureString parameter (with leading slash, e.g. /metaphor-gateway/warp-token) holding a Cloudflare Connector token. When set, the module attaches an instance profile that can read it and the gateway egresses through the Cloudflare (WARP) tunnel. Leave null for direct internet egress."
+  type        = string
+  default     = null
+}

@@ -1,0 +1,17 @@
+# Copy to terraform.tfvars and fill in your values.
+
+region   = "us-east-1"
+name     = "metaphor-nat-cf"
+vpc_id   = "vpc-0123456789abcdef0"
+vpc_cidr = "10.0.0.0/16"
+
+public_subnet_id = "subnet-0123456789abcdef0"
+
+private_route_table_ids = [
+  "rtb-0123456789abcdef0",
+]
+
+# Create the SSM SecureString first, then reference its name here:
+#   aws ssm put-parameter --type SecureString \
+#     --name /metaphor-gateway/warp-token --value <connector-token>
+warp_token_ssm_parameter = "/metaphor-gateway/warp-token"

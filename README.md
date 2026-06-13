@@ -10,10 +10,11 @@ cloudformation/
   multi-az.yml          One NAT instance per AZ (any number), zonal routing, optional EIPs
   gwlb.yml              HA fleet behind a Gateway Load Balancer: ASG, GWLB endpoints,
                         per-AZ routes, EIP pool options
+  cloudflare-warp.yml   Single NAT instance that egresses through a Cloudflare Connector (WARP) tunnel
 terraform/
-  modules/instance      Single NAT instance
+  modules/instance      Single NAT instance (optional Cloudflare WARP egress)
   modules/gwlb          GWLB fleet
-  examples/             single-instance, multi-az, eip, gwlb
+  examples/             single-instance, multi-az, eip, gwlb, cloudflare-warp
 ```
 
 ## How it works
@@ -86,6 +87,7 @@ In both cases the AMI is resolved automatically from `/aws/service/marketplace/p
 | Single AZ, dev/test, smallest footprint | `cloudformation/single-instance.yml` or `terraform/modules/instance` | One instance, one route. No HA: if the instance fails, egress stops until it is replaced. |
 | Multi-AZ, cost-conscious | `cloudformation/multi-az.yml` | One instance per AZ with zonal routing, so each AZ keeps its own egress path and avoids cross-AZ data charges. No automatic instance replacement: a failed instance needs manual or external remediation. |
 | Production HA | `cloudformation/gwlb.yml` or `terraform/modules/gwlb` | Auto Scaling group behind a Gateway Load Balancer with health-checked failover, per-AZ GWLB endpoints, and zero-downtime rolling updates via gossip. Adds the GWLB hourly and endpoint cost on top of the instances. |
+| Egress through Cloudflare | `cloudformation/cloudflare-warp.yml` or `terraform/examples/cloudflare-warp` | Single instance that tunnels egress through a Cloudflare Connector (WARP). Token read from an SSM SecureString. See "Cloudflare WARP egress" below. |
 
 The CloudFormation templates use the `AWS::LanguageExtensions` transform (`Fn::ForEach`) so they take lists rather than a fixed, numbered set of subnets. `single-instance.yml` accepts any number of route tables in `PrivateRouteTableIds`. The `multi-az.yml` and `gwlb.yml` templates take one entry per AZ across parallel lists: `AvailabilityZoneIndexes` (`0,1` for two AZs, `0,1,2` for three) drives the loop, and the subnet and route-table lists are read by position, so all three lists must be the same length. The Terraform modules take ordinary lists and need no index parameter.
 
@@ -104,13 +106,28 @@ The GWLB template manages a per-AZ EIP pool through its `EipsPerAz` parameter:
 - `1`: one stable IP per AZ. During a rolling replacement the new instance briefly uses a transient EIP (about 1-2 minutes) before the stable IP moves to it.
 - `2` or more: a strict allowlist pool. You supply `EipsPerAz * number of AZs` allocation IDs; instances only ever use IPs from the pool, so the set of possible egress IPs is exactly what you allowlist. Size the pool to the peak instance count per AZ during a rolling refresh (typically 2).
 
+## Cloudflare WARP egress
+
+The gateway can route egress through a Cloudflare Connector (WARP) tunnel rather than straight to the internet gateway, so outbound traffic exits via Cloudflare's network. `cloudformation/cloudflare-warp.yml` and `terraform/examples/cloudflare-warp` show this for a single instance.
+
+The Connector token is sensitive, so it is read at boot from an SSM SecureString parameter you create beforehand rather than embedded in the template:
+
+```sh
+aws ssm put-parameter --type SecureString \
+  --name /metaphor-gateway/warp-token --value <connector-token>
+```
+
+You then pass that parameter's name to the deployment. The instance is given a minimal instance profile that can read and decrypt it (`ssm:GetParameter` plus `kms:Decrypt` scoped to the SSM service), reads the token at boot, and registers the Connector. RFC1918 and link-local ranges are excluded from the tunnel, so VPC, IMDS, and SSM management traffic stay local. A public subnet and public IP are still needed for the boot-time token fetch and to reach Cloudflare's edge before the tunnel is up.
+
+For a Gateway Load Balancer fleet, Cloudflare supports a split-brain mode where GWLB health-check traffic returns to the load balancer (so auto scaling keeps working) while user traffic exits the tunnel. To use it, add the same `WARP_TOKEN_SSM` wiring and instance-role permission to `gwlb.yml`, plus `CLOUDFLARE_ENABLED=true` in the launch template user data.
+
 ## Requirements and notes
 
 - **Instance types.** ARM64 (Graviton) only: t4g.nano through t4g.large, c6g and c7g medium through xlarge. The templates default to t4g.small.
 - **IMDSv2.** The launch configurations enforce IMDSv2 (`HttpTokens: required`).
 - **Source/destination check.** Must be disabled for a NAT instance; the templates handle this on the relevant ENIs.
 - **Health API.** HTTP on port 8080, path `/health`, used by GWLB target group health checks. It also exposes `/gossip/peers` and, when an API secret is configured, authenticated NAT statistics endpoints under `/api/v1/`.
-- **Shell access.** To keep IAM out of the templates, no instance profile is attached (the GWLB template attaches a minimal gossip-only role). If you want SSM Session Manager access, add the `AmazonSSMManagedInstanceCore` managed policy to an instance profile (single-instance and multi-az) or to the gateway instance role (gwlb); otherwise use an SSH key of your own.
+- **Shell access.** The single-instance and multi-az templates attach no instance profile; the GWLB template attaches a minimal gossip-only role and the Cloudflare template a token-read-only role. If you want SSM Session Manager access, add the `AmazonSSMManagedInstanceCore` managed policy to an instance profile (creating one for single-instance and multi-az, or extending the existing role for gwlb and cloudflare-warp); otherwise use an SSH key of your own.
 - **Gossip.** UDP port 7470 between instances in the same AZ, authenticated with an HMAC key stored as an SSM SecureString. The GWLB template creates the key and security group rule for you.
 - **IPv4 only.** The gateway performs IPv4 NAT. IPv6 traffic is not translated or monitored; do not route IPv6 through the appliance.
 - **GENEVE.** Standard GENEVE on UDP 6081 with roughly 50-70 bytes of encapsulation overhead; account for this in MTU planning on the GWLB path.

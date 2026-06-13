@@ -6,9 +6,25 @@ data "aws_ssm_parameter" "ami" {
   name = "/aws/service/marketplace/prod-34beghzp66pd4/${var.gateway_version}"
 }
 
+data "aws_partition" "current" {}
+data "aws_region" "current" {}
+data "aws_caller_identity" "current" {}
+
 locals {
   use_existing_eip = var.eip_allocation_id != null
   associate_eip    = var.create_eip || local.use_existing_eip
+
+  # When a Cloudflare Connector token parameter is given, the instance reads it
+  # from SSM at boot and egresses through the WARP tunnel.
+  warp_enabled = var.warp_token_ssm_parameter != null
+
+  # User data is the AMI's env file. Plain NAT mode keeps GENEVE off; the WARP
+  # line is added only when a token parameter is configured.
+  user_data = join("\n", concat(
+    ["GENEVE_ENABLED=false"],
+    local.warp_enabled ? ["WARP_TOKEN_SSM=${var.warp_token_ssm_parameter}"] : [],
+    [""],
+  ))
 }
 
 # ---------------------------------------------------------------------------
@@ -54,6 +70,9 @@ resource "aws_instance" "this" {
   subnet_id              = var.public_subnet_id
   vpc_security_group_ids = [aws_security_group.nat.id]
 
+  # Only attached when a WARP token parameter is set; plain NAT needs no IAM.
+  iam_instance_profile = local.warp_enabled ? aws_iam_instance_profile.warp[0].name : null
+
   # Required for NAT: the instance forwards packets that are not addressed
   # to it, which source/dest checking would otherwise drop.
   source_dest_check = false
@@ -67,16 +86,69 @@ resource "aws_instance" "this" {
   }
 
   # The AMI writes user data verbatim to /etc/flowd/environment (env-file
-  # format). Plain NAT mode needs nothing else: interfaces are auto-detected
-  # at boot.
-  user_data                   = <<-EOT
-    GENEVE_ENABLED=false
-  EOT
+  # format). Interfaces are auto-detected at boot.
+  user_data                   = local.user_data
   user_data_replace_on_change = true
 
   tags = {
     Name = "${var.name}-nat"
   }
+}
+
+# ---------------------------------------------------------------------------
+# Cloudflare Connector (WARP) egress: instance role to read the token from SSM.
+#
+# The boot script runs `aws ssm get-parameter --with-decryption`, so the role
+# needs ssm:GetParameter on the token parameter plus kms:Decrypt for the
+# SecureString. kms:Decrypt is scoped to the SSM service, which covers the
+# default SSM key (alias/aws/ssm); for a customer-managed key, allow that key
+# ARN instead. Created only when warp_token_ssm_parameter is set.
+# ---------------------------------------------------------------------------
+resource "aws_iam_role" "warp" {
+  count       = local.warp_enabled ? 1 : 0
+  name_prefix = "${var.name}-warp-"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "warp" {
+  count = local.warp_enabled ? 1 : 0
+  name  = "ReadWarpToken"
+  role  = aws_iam_role.warp[0].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:${data.aws_partition.current.partition}:ssm:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:parameter${var.warp_token_ssm_parameter}"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "kms:Decrypt"
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "kms:ViaService" = "ssm.${data.aws_region.current.name}.amazonaws.com"
+          }
+        }
+      },
+    ]
+  })
+}
+
+resource "aws_iam_instance_profile" "warp" {
+  count       = local.warp_enabled ? 1 : 0
+  name_prefix = "${var.name}-warp-"
+  role        = aws_iam_role.warp[0].name
 }
 
 # ---------------------------------------------------------------------------
