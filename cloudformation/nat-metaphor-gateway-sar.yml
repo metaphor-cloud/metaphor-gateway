@@ -1,0 +1,986 @@
+# Metaphor Gateway: NAT gateway, Lambda functions from the metaphor-gateway-manager application.
+# Generated from release v1.0.18. Do not edit: the next release overwrites this file.
+#
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Network by Metaphor (NAT Only) - eBPF NAT gateway without Gateway Load Balancer.
+  Private route tables and the Elastic IP point at one persistent network
+  interface that an Auto Scaling group of one moves between gateway instances on
+  replacement. For high availability across multiple AZs, use the full GWLB
+  template instead.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network Configuration
+        Parameters:
+          - VpcId
+          - PublicSubnetId
+      - Label:
+          default: Private Subnet Routing
+        Parameters:
+          - PrivateRouteTable1
+          - PrivateRouteTable2
+          - PrivateRouteTable3
+          - PrivateRouteTable4
+          - PrivateRouteTable5
+          - PrivateRouteTable6
+      - Label:
+          default: Elastic IP
+        Parameters:
+          - EipAllocationId
+      - Label:
+          default: Instance Configuration
+        Parameters:
+          - GatewayVersion
+          - InstanceType
+      - Label:
+          default: Monitoring & Logging
+        Parameters:
+          - EnableCloudWatch
+          - LogRetentionDays
+      - Label:
+          default: Optional Integrations
+        Parameters:
+          - WarpTokenParameterPrefix
+          - WarpClientCidrs
+          - EnableWarpIngressSnat
+          - ShipConnectionReceipts
+      - Label:
+          default: SIEM Log Shipping (Huntress Managed SIEM or any HEC / syslog receiver)
+        Parameters:
+          - SiemHecTokenParameter
+          - SiemHecUrl
+          - SiemSyslogTarget
+          - SiemSources
+          - HuntressAccountKeyParameter
+          - HuntressOrganizationKey
+          - HuntressAgentTags
+      - Label:
+          default: Connection Limits (advanced)
+        Parameters:
+          - MaxConnectionsPerSource
+          - MaxConnections
+      - Label:
+          default: Support Access
+        Parameters:
+          - EnableSsmAgent
+      - Label:
+          default: Automatic Updates (only applies when Gateway Version is 'latest' or 'stable')
+        Parameters:
+          - AutoUpdateEnabled
+          - UpdateCheckSchedule
+          - UpdateNotificationEmail
+      - Label:
+          default: Advanced (Gateway Manager)
+        Parameters:
+          - GatewayManagerApplicationId
+          - GatewayManagerVersion
+    ParameterLabels:
+      VpcId:
+        default: VPC
+      PublicSubnetId:
+        default: Public Subnet for NAT Instance
+      PrivateRouteTable1:
+        default: Private Route Table 1 (required)
+      PrivateRouteTable2:
+        default: Private Route Table 2 (optional)
+      PrivateRouteTable3:
+        default: Private Route Table 3 (optional)
+      PrivateRouteTable4:
+        default: Private Route Table 4 (optional)
+      PrivateRouteTable5:
+        default: Private Route Table 5 (optional)
+      PrivateRouteTable6:
+        default: Private Route Table 6 (optional)
+      EipAllocationId:
+        default: Existing EIP Allocation ID (optional)
+      GatewayVersion:
+        default: Network by Metaphor Version
+      InstanceType:
+        default: NAT Instance Type
+      EnableCloudWatch:
+        default: Enable CloudWatch Metrics & Logs
+      LogRetentionDays:
+        default: Log Retention (Days)
+      WarpTokenParameterPrefix:
+        default: Cloudflare Connector Token SSM Prefix
+      WarpClientCidrs:
+        default: Cloudflare WARP Client CIDRs
+      EnableWarpIngressSnat:
+        default: Show workloads the gateway address for inbound WARP traffic
+      ShipConnectionReceipts:
+        default: Copy Connection Receipts to Scry
+      SiemHecTokenParameter:
+        default: HEC Token SSM Parameter
+      SiemHecUrl:
+        default: HEC Endpoint URL
+      SiemSyslogTarget:
+        default: Syslog Collector
+      SiemSources:
+        default: Records to Ship
+      HuntressAccountKeyParameter:
+        default: Huntress Account Key SSM Parameter
+      HuntressOrganizationKey:
+        default: Huntress Organization Key
+      HuntressAgentTags:
+        default: Huntress Agent Tags
+      MaxConnectionsPerSource:
+        default: Most Connections per Source Address
+      MaxConnections:
+        default: Connection Table Size
+      EnableSsmAgent:
+        default: Enable SSM Agent (remote shell access)
+      AutoUpdateEnabled:
+        default: Auto-roll to new AMIs (latest or stable)
+      UpdateCheckSchedule:
+        default: Update Check Frequency
+      UpdateNotificationEmail:
+        default: Update Notification Email
+      GatewayManagerApplicationId:
+        default: Gateway Manager SAR Application ID
+      GatewayManagerVersion:
+        default: Gateway Manager Version
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC where the NAT instance will be deployed.
+
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      Public subnet with an internet gateway route. The NAT instance will be
+      launched here with source/dest check disabled.
+
+  PrivateRouteTable1:
+    Type: String
+    Description: >-
+      Route table ID for the first private subnet. A 0.0.0.0/0 route pointing
+      to the NAT instance will be added.
+    AllowedPattern: 'rtb-[a-z0-9]+'
+    ConstraintDescription: Must be a valid route table ID (e.g. rtb-abc123).
+
+  PrivateRouteTable2:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional second route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable3:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional third route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable4:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional fourth route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable5:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional fifth route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable6:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional sixth route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  EipAllocationId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(eipalloc-[0-9a-f]{8}([0-9a-f]{9})?)?'
+    ConstraintDescription: Must be an Elastic IP allocation ID (eipalloc-...) or empty.
+    Description: >-
+      Optional existing Elastic IP allocation ID (e.g. eipalloc-abc123) for the
+      gateway's stable public address. Leave empty to allocate a new EIP. An EIP
+      is always used: egress leaves by a persistent secondary network interface,
+      and AWS never auto-assigns a public IP to one.
+
+  GatewayVersion:
+    Type: String
+    Default: latest
+    AllowedPattern: '^(latest|[0-9A-Za-z][0-9A-Za-z._-]*)$'
+    Description: >-
+      Network by Metaphor version to run. Use 'latest' to always launch the newest
+      published AMI (resolved from AWS Marketplace at instance launch time),
+      'stable' for the newest version that stayed the latest for 2 days without
+      a newer one replacing it (production trailing test and dev), or pin to a
+      specific published version (e.g. 1.4.0) for reproducible deploys.
+      The instance resolves
+      resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/<this value> - so the
+      value must be 'latest', 'stable' or a version label the seller has
+      published; 'stable' instead resolves /flow/<stack name>/stable-ami, which
+      the stack keeps up to date. Changing
+      a pinned version replaces the NAT instance.
+
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues:
+      - t4g.nano
+      - t4g.micro
+      - t4g.small
+      - t4g.medium
+      - t4g.large
+      - c6g.medium
+      - c6g.large
+      - c6g.xlarge
+      - c7g.medium
+      - c7g.large
+      - c7g.xlarge
+    Description: >-
+      EC2 instance type (ARM64/Graviton).
+      t4g.small handles most workloads; t4g.medium for up to 9.5 Gbps.
+
+  EnableCloudWatch:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Publish NAT metrics and logs to CloudWatch.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues:
+      - 1
+      - 3
+      - 7
+      - 14
+      - 30
+      - 60
+      - 90
+      - 180
+      - 365
+    Description: Number of days to retain CloudWatch logs.
+
+  WarpTokenParameterPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '(/[a-zA-Z0-9_.\-/]+[^/])?'
+    ConstraintDescription: Must be an SSM parameter path starting with / and without a trailing slash, or empty.
+    Description: >-
+      SSM parameter PREFIX holding the per-AZ Cloudflare Connector tokens for
+      DDoS-protected egress and WARP ingress to your advertised subnets (leave
+      empty to disable). There is one HA connector per availability zone, each
+      advertising only that AZ's subnets, which keeps ingress and egress in-AZ
+      and avoids asymmetric routing. Each gateway resolves its own AZ and reads
+      <prefix>/<az-name>, e.g. /flow/prod/cloudflare-connector/ap-southeast-2a.
+      Populate it with scripts/cf-connector-provision.sh. An AZ with no token
+      stays NAT-only rather than registering another AZ's connector.
+
+  WarpClientCidrs:
+    Type: String
+    Default: '100.96.0.0/12'
+    AllowedPattern: '(((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])(,((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9]))*)?'
+    ConstraintDescription: Comma-separated IPv4 CIDRs with no spaces (for example 100.96.0.0/12), or empty.
+    Description: >-
+      Comma-separated CIDRs that Cloudflare WARP clients source from. Replies
+      from your workloads to these ranges bypass SNAT, so the client sees the
+      workload's real address and inbound connections to your advertised subnets
+      complete. Only consulted when a connector token prefix is configured.
+      Change this only if your account uses a non-default client range.
+      IMPORTANT for inbound: with EnableWarpIngressSnat left off, an inbound
+      WARP request reaches your workload with the client's own address as the
+      source, so workload security groups must allow THESE CIDRs on the ports
+      you expose. Turn EnableWarpIngressSnat on to allow the gateway instead.
+
+  EnableWarpIngressSnat:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Substitute the gateway's own address as the source of inbound WARP
+      requests, so your workloads see one fixed address instead of anywhere in
+      WarpClientCidrs and their security groups can allow the gateway rather
+      than the whole client range. OFF by default because it changes what your
+      workloads observe: with it on, allow the gateway's private address on the
+      ports you expose; with it off, allow WarpClientCidrs. Replies to the
+      client are unaffected either way and still carry the workload's real
+      address. Turn this on if you cannot predict which client addresses will
+      reach your workloads, and off if anything downstream authorises or logs
+      by WARP client address. Only consulted when a connector token prefix is
+      configured.
+
+  ShipConnectionReceipts:
+    Type: String
+    Default: 'Off'
+    AllowedValues:
+      - 'Off'
+      - 'Failures'
+      - 'All'
+    Description: >-
+      Which per-connection receipts the gateways copy to Scry. Every gateway
+      keeps its receipts in its own database and sends Scry only counts; Scry
+      reads the receipts from the gateway when someone searches, so they stay
+      in this account and go with an instance when it is replaced. Failures
+      also copies the connections that did not end cleanly, All copies every
+      receipt, so they outlive the instance and are searchable while it is
+      offline.
+
+  SiemHecTokenParameter:
+    Type: String
+    Default: ''
+    AllowedPattern: '(/[a-zA-Z0-9_.\-/]+[^/])?'
+    ConstraintDescription: Must be an SSM parameter name starting with / and without a trailing slash, or empty.
+    Description: >-
+      Name of an SSM SecureString holding an HTTP Event Collector token (leave
+      empty to disable). With it set, every gateway ships its connection
+      records, security events and service logs to the HEC endpoint below as
+      ECS-shaped JSON. For Huntress Managed SIEM create the token under SIEM >
+      Source Management > Add HEC, and store it with
+      `aws ssm put-parameter --type SecureString`.
+
+  SiemHecUrl:
+    Type: String
+    Default: 'https://hec.huntress.io/services/collector'
+    AllowedPattern: 'https://[^\s]+'
+    ConstraintDescription: Must be an https:// URL.
+    Description: >-
+      Splunk-compatible HEC endpoint. The default is Huntress Managed SIEM's.
+      Only used when a HEC token parameter is set.
+
+  SiemSyslogTarget:
+    Type: String
+    Default: ''
+    AllowedPattern: '((udp|tcp)://[a-zA-Z0-9.\-]+(:[0-9]{1,5})?)?'
+    ConstraintDescription: Must be udp://host[:port] or tcp://host[:port], or empty.
+    Description: >-
+      Syslog collector for RFC 5424 records, e.g. udp://10.0.1.20:514 for a
+      Huntress agent in syslog-collector mode (leave empty to disable). The
+      collector must be reachable from the gateway inside your network:
+      Huntress does not accept encrypted syslog, so records travel in clear
+      text. Port 514 when none is given.
+
+  SiemSources:
+    Type: String
+    Default: 'connections,events,journal'
+    AllowedPattern: '(connections|events|journal)(,(connections|events|journal))*'
+    ConstraintDescription: A comma-separated list of connections, events and journal.
+    Description: >-
+      Which records the HEC and syslog sinks receive. connections is one record
+      per connection start and end (5-tuple, NAT translation, bytes, packets)
+      and is by far the largest; events is the gateway's security and lifecycle
+      events; journal is the gateway's service logs. Huntress bills each HEC
+      source against a monthly ingest allowance.
+
+  HuntressAccountKeyParameter:
+    Type: String
+    Default: ''
+    AllowedPattern: '(/[a-zA-Z0-9_.\-/]+[^/])?'
+    ConstraintDescription: Must be an SSM parameter name starting with / and without a trailing slash, or empty.
+    Description: >-
+      Name of an SSM SecureString holding your Huntress account key (leave
+      empty to skip). With it and an organization key set, every gateway
+      installs the Huntress agent on first boot, which then collects the
+      gateway's logs for Huntress itself. Huntress requires 2 GB of RAM for the
+      agent, so this needs t4g.small or larger. Each replaced instance
+      registers as a new agent.
+
+  HuntressOrganizationKey:
+    Type: String
+    Default: ''
+    AllowedPattern: '[a-zA-Z0-9_.\-]*'
+    ConstraintDescription: Letters, digits, '.', '_' and '-' only.
+    Description: >-
+      The Huntress organization the gateway agents join. Required with the
+      account key parameter.
+
+  HuntressAgentTags:
+    Type: String
+    Default: ''
+    AllowedPattern: '[a-zA-Z0-9_.,\-]*'
+    ConstraintDescription: A comma-separated list of tags, letters, digits, '.', '_' and '-'.
+    Description: Optional comma-separated tags for the Huntress agents.
+
+  MaxConnectionsPerSource:
+    Type: String
+    Default: ''
+    AllowedPattern: '[0-9]{0,7}'
+    ConstraintDescription: A whole number, or empty for the default.
+    Description: >-
+      Most connections one source address may hold through the gateway at once.
+      Empty keeps the default, 4096. A source at the limit has its new
+      connections dropped until some of its existing ones close, which stops a
+      single workload exhausting the gateway's ports; the gateway logs and
+      counts every such drop. 0 removes the limit.
+
+  MaxConnections:
+    Type: String
+    Default: ''
+    AllowedPattern: '[0-9]{0,7}'
+    ConstraintDescription: A whole number, or empty for the default.
+    Description: >-
+      Size of the gateway's connection table: how many connections it can
+      translate at once. Empty sizes it from instance memory (10% of RAM,
+      16384 to 524288). Each slot reserves about 440 bytes of kernel memory
+      up front whether used or not (four tables of one entry per slot), so
+      1048576 reserves about 460 MB. Keep it well inside the instance's memory:
+      that memory is not available to anything else on the gateway.
+
+  EnableSsmAgent:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Run the AWS Systems Manager agent so you can open a shell on the gateway
+      with Session Manager. OFF by default: the image ships the agent masked so
+      the gateway does not run a remote-exec root agent unless you ask it to.
+      Turning this on grants a root shell to any principal in this account
+      holding ssm:StartSession or ssm:SendCommand on the instance, so scope
+      those permissions before enabling it. Nothing else about the gateway
+      changes, and no reboot is needed beyond the instance replacement this
+      parameter triggers. Enable it when you need to diagnose the gateway from
+      the inside - routing, tunnel state, interface configuration - and turn it
+      back off afterwards.
+
+  AutoUpdateEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      When Gateway Version is 'latest' or 'stable', periodically check for a
+      newer AMI on that channel and replace the gateways by instance refresh.
+      Ignored when a specific version is pinned (pinned versions only change on
+      a stack update). With 'stable' and this off, stable is fixed when the
+      stack is created.
+
+  UpdateCheckSchedule:
+    Type: String
+    Default: 'rate(1 day)'
+    AllowedPattern: 'rate\([1-9][0-9]* (minute|minutes|hour|hours|day|days)\)|cron\([0-9A-Za-z*?/,#L-]+( [0-9A-Za-z*?/,#L-]+){5}\)'
+    ConstraintDescription: 'An EventBridge schedule, for example rate(1 day), rate(12 hours) or cron(0 2 * * ? *).'
+    Description: >-
+      How often to check for a newer 'latest' AMI. Use EventBridge schedule syntax:
+      rate(1 day), rate(12 hours), or cron(0 2 * * ? *).
+
+  UpdateNotificationEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '([A-Za-z0-9._%+-]+@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,})?'
+    ConstraintDescription: Must be an email address with no spaces, or empty.
+    Description: >-
+      Email address notified when the NAT instance is replaced for a new AMI.
+      Leave empty to skip. You will receive an SNS confirmation email after deploying.
+
+  GatewayManagerApplicationId:
+    Type: String
+    Default: 'arn:aws:serverlessrepo:us-east-1:189292791360:applications/metaphor-gateway-manager'
+    Description: >-
+      ARN of the published metaphor-gateway-manager Serverless Application
+      Repository application that supplies this gateway's Lambda functions.
+
+  GatewayManagerVersion:
+    Type: String
+    Default: '1.0.0'
+    Description: SemanticVersion of the metaphor-gateway-manager SAR application to deploy.
+
+Rules:
+  WarpNeedsMoreThanNano:
+    RuleCondition: !Not [!Equals [!Ref WarpTokenParameterPrefix, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref InstanceType, t4g.nano]]
+        AssertDescription: >-
+          The Cloudflare WARP connector needs more memory than a t4g.nano has.
+          Choose t4g.micro or larger, or leave WarpTokenParameterPrefix empty.
+
+  HuntressAgentNeedsTwoGiB:
+    RuleCondition: !Not [!Equals [!Ref HuntressAccountKeyParameter, '']]
+    Assertions:
+      - Assert: !Not [!Contains [[t4g.nano, t4g.micro], !Ref InstanceType]]
+        AssertDescription: >-
+          The Huntress agent needs 2 GB of RAM. Choose t4g.small or larger, or
+          leave HuntressAccountKeyParameter empty.
+      - Assert: !Not [!Equals [!Ref HuntressOrganizationKey, '']]
+        AssertDescription: HuntressOrganizationKey is required with HuntressAccountKeyParameter.
+  HuntressOrganizationKeyNeedsAccountKey:
+    RuleCondition: !Not [!Equals [!Ref HuntressOrganizationKey, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref HuntressAccountKeyParameter, '']]
+        AssertDescription: HuntressAccountKeyParameter is required with HuntressOrganizationKey.
+
+Conditions:
+  HasWarpToken: !Not [!Equals [!Ref WarpTokenParameterPrefix, '']]
+  HasSiemHecToken: !Not [!Equals [!Ref SiemHecTokenParameter, '']]
+  HasHuntressAgent: !Not [!Equals [!Ref HuntressAccountKeyParameter, '']]
+  CloudWatchEnabled: !Equals [!Ref EnableCloudWatch, 'true']
+  CreateEip: !Equals [!Ref EipAllocationId, '']
+  UseExistingEip: !Not [!Equals [!Ref EipAllocationId, '']]
+  HasRT2: !Not [!Equals [!Ref PrivateRouteTable2, '']]
+  HasRT3: !Not [!Equals [!Ref PrivateRouteTable3, '']]
+  HasRT4: !Not [!Equals [!Ref PrivateRouteTable4, '']]
+  HasRT5: !Not [!Equals [!Ref PrivateRouteTable5, '']]
+  HasRT6: !Not [!Equals [!Ref PrivateRouteTable6, '']]
+  UsesLatest: !Equals [!Ref GatewayVersion, 'latest']
+  UsesStable: !Equals [!Ref GatewayVersion, 'stable']
+  AutoRefreshEnabled: !And
+    - !Equals [!Ref AutoUpdateEnabled, 'true']
+    - !Or [!Condition UsesLatest, !Condition UsesStable]
+  HasAmiUpdater: !Or [!Condition AutoRefreshEnabled, !Condition UsesStable]
+
+Resources:
+  NATSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${AWS::StackName} - NAT instance'
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Internet egress for NAT traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-sg'
+
+  FlowInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: FlowAgentLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/*'
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/*:*'
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - ec2:DescribeTags
+                  - ec2:DescribeVolumes
+                Resource: '*'
+              - Effect: Deny
+                Action: logs:CreateLogGroup
+                Resource: '*'
+        - PolicyName: FlowCloudWatchMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace:
+                      - Flow/NAT
+                      - CWAgent
+        - PolicyName: FlowGossip
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+        - PolicyName: FlowWorkloadDiscovery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeInstances
+                  - ecs:ListClusters
+                  - ecs:ListServices
+                  - ecs:ListTasks
+                  - ecs:ListContainerInstances
+                  - ecs:ListTagsForResource
+                  - ecs:DescribeTasks
+                  - ecs:DescribeServices
+                  - ecs:DescribeContainerInstances
+                  - ecs:DescribeTaskDefinition
+                Resource: '*'
+        - !If
+          - HasWarpToken
+          - PolicyName: FlowWarpToken
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ssm:GetParameter
+                  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${WarpTokenParameterPrefix}/*'
+          - !Ref 'AWS::NoValue'
+        - !If
+          - HasSiemHecToken
+          - PolicyName: FlowSiemHecToken
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ssm:GetParameter
+                  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SiemHecTokenParameter}'
+          - !Ref 'AWS::NoValue'
+        - !If
+          - HasHuntressAgent
+          - PolicyName: FlowHuntressAccountKey
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ssm:GetParameter
+                  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${HuntressAccountKeyParameter}'
+          - !Ref 'AWS::NoValue'
+
+  FlowCutoverSignalPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: FlowCutoverSignal
+      Roles:
+        - !Ref FlowInstanceRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            Condition:
+              StringEquals:
+                aws:ARN: '${ec2:SourceInstanceARN}'
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - metaphor:gateway-state
+
+  FlowInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref FlowInstanceRole
+
+  FlowdLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CloudWatchEnabled
+    Properties:
+      LogGroupName: !Sub '/flow/${AWS::StackName}/nat/flowd'
+      RetentionInDays: !Ref LogRetentionDays
+
+  FlowSystemLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CloudWatchEnabled
+    Properties:
+      LogGroupName: !Sub '/flow/${AWS::StackName}/nat/system'
+      RetentionInDays: !Ref LogRetentionDays
+
+  NatVpcIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref NATSecurityGroup
+      IpProtocol: '-1'
+      SourcePrefixListId: !GetAtt VpcPrefixList.PrefixListId
+      Description: All traffic from VPC (for NAT forwarding)
+
+  VpcPrefixList:
+    Type: Custom::NetworkDetails
+    Properties:
+      ServiceToken: !GetAtt GatewayManager.Outputs.NetworkDetailsServiceToken
+      Name: !Sub '${AWS::StackName}-vpc'
+      VpcId: !Ref VpcId
+
+  GossipHmacSecret:
+    Type: Custom::GossipSecret
+    Properties:
+      ServiceToken: !GetAtt GatewayManager.Outputs.GossipSecretServiceToken
+      ParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
+
+  EgressEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      Description: !Sub '${AWS::StackName} NAT egress (moves between gateway instances)'
+      SubnetId: !Ref PublicSubnetId
+      GroupSet:
+        - !Ref NATSecurityGroup
+      SourceDestCheck: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-egress'
+        - Key: metaphor:stack-name
+          Value: !Ref AWS::StackName
+
+  NewEIP:
+    Type: AWS::EC2::EIP
+    Condition: CreateEip
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-eip'
+
+  EIPAssociationNew:
+    Type: AWS::EC2::EIPAssociation
+    Condition: CreateEip
+    Properties:
+      AllocationId: !GetAtt NewEIP.AllocationId
+      NetworkInterfaceId: !Ref EgressEni
+
+  EIPAssociationExisting:
+    Type: AWS::EC2::EIPAssociation
+    Condition: UseExistingEip
+    Properties:
+      AllocationId: !Ref EipAllocationId
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Condition: HasRT2
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute3:
+    Type: AWS::EC2::Route
+    Condition: HasRT3
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable3
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute4:
+    Type: AWS::EC2::Route
+    Condition: HasRT4
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable4
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute5:
+    Type: AWS::EC2::Route
+    Condition: HasRT5
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable5
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute6:
+    Type: AWS::EC2::Route
+    Condition: HasRT6
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable6
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  NatLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !If
+          - UsesStable
+          - !Sub
+            - resolve:ssm:${Name}
+            - Name: !GetAtt StableAmi.ParameterName
+          - !Sub resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt FlowInstanceProfile.Arn
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            SubnetId: !Ref PublicSubnetId
+            Groups:
+              - !Ref NATSecurityGroup
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          HttpEndpoint: enabled
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-nat'
+              - Key: metaphor:stack-name
+                Value: !Ref AWS::StackName
+          - ResourceType: network-interface
+            Tags:
+              - Key: metaphor:stack-name
+                Value: !Ref AWS::StackName
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              WARP_TOKEN_SSM_PREFIX=${WarpTokenSsmPrefix}
+              FLOW_WARP_CLIENT_CIDRS=${WarpClientCidrsResolved}
+              ENABLE_CLOUDWATCH=${EnableCloudWatch}
+              CLOUDFLARE_ENABLED=${CfEnabled}
+              FLOW_LOG_GROUP=/flow/${AWS::StackName}/nat/flowd
+              ENABLE_SSM_AGENT=${EnableSsmAgent}
+              FLOW_SIEM_HEC_TOKEN_SOURCE=${SiemHecTokenSource}
+              FLOW_SIEM_HEC_URL=${SiemHecUrl}
+              FLOW_SIEM_SYSLOG_TARGET=${SiemSyslogTarget}
+              FLOW_SIEM_SOURCES=${SiemSources}
+              FLOW_RECEIPTS_SHIP=${ShipConnectionReceipts}
+              FLOW_MAX_PER_SOURCE=${MaxConnectionsPerSource}
+              FLOW_MAX_CONNECTIONS=${MaxConnections}
+              FLOW_HUNTRESS_ACCOUNT_KEY_SSM=${HuntressAccountKeyParameter}
+              FLOW_HUNTRESS_ORG_KEY=${HuntressOrganizationKey}
+              FLOW_HUNTRESS_TAGS=${HuntressAgentTags}
+              FLOW_WARP_INGRESS_SNAT=${WarpIngressSnatResolved}
+              GENEVE_ENABLED=false
+              FLOW_INTERNET_ENI_DEVICE_INDEX=1
+              FLOW_CUTOVER_SIGNAL=true
+              FLOW_DEPLOYMENT_ID=${AWS::StackId}
+              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
+            - CfEnabled: !If [HasWarpToken, 'true', 'false']
+              WarpTokenSsmPrefix: !If [HasWarpToken, !Ref WarpTokenParameterPrefix, '']
+              WarpClientCidrsResolved: !If [HasWarpToken, !Ref WarpClientCidrs, '']
+              SiemHecTokenSource: !If [HasSiemHecToken, !Sub 'ssm://${SiemHecTokenParameter}', '']
+              WarpIngressSnatResolved: !If [HasWarpToken, !Ref EnableWarpIngressSnat, 'false']
+
+  NatAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - GatewayManager
+      - FlowCutoverSignalPolicy
+      - NatVpcIngressRule
+      - GossipHmacSecret
+      - EgressEni
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: false
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-nat'
+      MinSize: '1'
+      MaxSize: '2'
+      DesiredCapacity: '1'
+      VPCZoneIdentifier:
+        - !Ref PublicSubnetId
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NatLaunchTemplate
+        Version: !GetAtt NatLaunchTemplate.LatestVersionNumber
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 900
+      LifecycleHookSpecificationList:
+        - LifecycleHookName: !Sub '${AWS::StackName}-launch-hook'
+          LifecycleTransition: autoscaling:EC2_INSTANCE_LAUNCHING
+          HeartbeatTimeout: 900
+          DefaultResult: ABANDON
+        - LifecycleHookName: !Sub '${AWS::StackName}-terminate-hook'
+          LifecycleTransition: autoscaling:EC2_INSTANCE_TERMINATING
+          HeartbeatTimeout: 120
+          DefaultResult: CONTINUE
+      Tags:
+        - Key: metaphor:stack-name
+          Value: !Ref AWS::StackName
+          PropagateAtLaunch: false
+
+  StableAmi:
+    Type: Custom::StableAmi
+    Condition: UsesStable
+    Properties:
+      ServiceToken: !GetAtt GatewayManager.Outputs.StableAmiServiceToken
+
+  GatewayManager:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location:
+        ApplicationId: !Ref GatewayManagerApplicationId
+        SemanticVersion: !Ref GatewayManagerVersion
+      Parameters:
+        Mode: nat-only
+        GatewayStackName: !Ref AWS::StackName
+        NatAsgNames: !Sub '${AWS::StackName}-nat'
+        EgressEniIds: !Ref EgressEni
+        Channel: !If [UsesStable, stable, latest]
+        AutoUpdateEnabled: !If [AutoRefreshEnabled, 'true', 'false']
+        UpdateCheckSchedule: !Ref UpdateCheckSchedule
+        UpdateNotificationEmail: !Ref UpdateNotificationEmail
+
+Outputs:
+  AutoScalingGroupName:
+    Description: Auto Scaling group running the gateway (one instance)
+    Value: !Ref NatAutoScalingGroup
+
+  EgressNetworkInterfaceId:
+    Description: Persistent egress interface the private routes and the EIP point at
+    Value: !Ref EgressEni
+
+  EgressPrivateIp:
+    Description: Private IP of the persistent egress interface
+    Value: !GetAtt EgressEni.PrimaryPrivateIpAddress
+
+  NATInstancePublicIp:
+    Description: Elastic IP the gateway egresses from
+    Value: !If
+      - CreateEip
+      - !Ref NewEIP
+      - !Ref EipAllocationId
+
+  FlowdLogGroupName:
+    Condition: CloudWatchEnabled
+    Description: CloudWatch log group for flowd daemon logs
+    Value: !Sub '/flow/${AWS::StackName}/nat/flowd'
+
+  CurrentInstanceCommand:
+    Description: AWS CLI command that prints the gateway instance currently in service
+    Value: !Sub 'aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names ${NatAutoScalingGroup} --region ${AWS::Region} --query "AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId" --output text'
+
+  AmiUpdaterCheckCommand:
+    Condition: HasAmiUpdater
+    Description: >-
+      AWS CLI command to immediately check for a newer AMI and replace the gateway if found
+    Value: !Sub 'aws lambda invoke --function-name ${AWS::StackName}-ami-updater --region ${AWS::Region} /dev/stdout'
+
+  GatewayVersionResolved:
+    Description: SSM parameter the gateway resolves for its AMI at each launch
+    Value: !If
+      - UsesStable
+      - !Sub 'resolve:ssm:/flow/${AWS::StackName}/stable-ami'
+      - !Sub 'resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}'

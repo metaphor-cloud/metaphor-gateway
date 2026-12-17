@@ -1,24 +1,29 @@
-output "gwlb_arn" {
-  description = "ARN of the Gateway Load Balancer."
-  value       = aws_lb.this.arn
+output "stack_id" {
+  description = "CloudFormation stack that holds the gateway fleet."
+  value       = aws_cloudformation_stack.gateway.id
 }
 
 output "endpoint_service_name" {
-  description = "GWLB endpoint service name (for creating additional endpoints)."
-  value       = aws_vpc_endpoint_service.this.service_name
+  description = "Gateway Load Balancer endpoint service, for creating further endpoints."
+  value       = aws_cloudformation_stack.gateway.outputs["GWLBEndpointServiceName"]
+}
+
+output "autoscaling_group_name" {
+  description = "Auto Scaling group that holds the gateways."
+  value       = aws_cloudformation_stack.gateway.outputs["AutoScalingGroupName"]
 }
 
 output "target_group_arn" {
-  description = "GENEVE target group ARN (for monitoring target health)."
-  value       = aws_lb_target_group.this.arn
+  description = "Gateway Load Balancer target group. Its target health is the fleet's health."
+  value       = aws_cloudformation_stack.gateway.outputs["GWLBTargetGroupArn"]
 }
 
-output "asg_name" {
-  description = "Auto Scaling group managing the NAT instances."
-  value       = aws_autoscaling_group.this.name
+output "gateway_version" {
+  description = "Version or channel the gateways resolve their AMI from."
+  value       = aws_cloudformation_stack.gateway.outputs["GatewayVersionResolved"]
 }
 
-output "endpoint_ids" {
-  description = "GWLB endpoint IDs, one per endpoint subnet (in input order)."
-  value       = aws_vpc_endpoint.gwlb[*].id
+output "stack_outputs" {
+  description = "Every output of the stack, including the command for running an update check."
+  value       = aws_cloudformation_stack.gateway.outputs
 }

@@ -1,137 +1,182 @@
-# Metaphor Gateway deployment examples
+# Metaphor Gateway
 
-Metaphor Gateway is an EC2-based NAT gateway appliance for AWS, delivered as an AMI on the AWS Marketplace. The datapath is an eBPF program (the `flowd` daemon, written in Rust) that performs SNAT/DNAT for TCP, UDP, and ICMP in the kernel TC layer, without netfilter NAT or conntrack. You launch it from the Marketplace AMI, configure it with plain key=value user data, and route private subnets through it. There are no agents to install and no configuration management to run on the instance.
+Metaphor Gateway is a NAT gateway for AWS that runs on EC2 instances in your own
+account. It is sold as an AMI on AWS Marketplace. NAT happens in eBPF, there is
+no per-gigabyte processing charge, and every connection is visible in a
+dashboard.
 
-This repository contains CloudFormation templates and Terraform modules for the common deployment patterns:
+This repository holds what you need to deploy it outside the Marketplace
+console: the CloudFormation templates of the current release, and Terraform
+modules and examples that deploy the same templates.
 
 ```
 cloudformation/
-  single-instance.yml   One NAT instance, optional EIP, routes for any number of private route tables
-  multi-az.yml          One NAT instance per AZ (any number), zonal routing, optional EIPs
-  gwlb.yml              HA fleet behind a Gateway Load Balancer: ASG, GWLB endpoints,
-                        per-AZ routes, EIP pool options
-  cloudflare-warp.yml   Single NAT instance that egresses through a Cloudflare Connector (WARP) tunnel
+  nat-metaphor-gateway.yml        One gateway, no load balancer
+  gwlb-metaphor-gateway.yml       A fleet behind a Gateway Load Balancer
+  nat-metaphor-gateway-sar.yml    The same two, with their Lambda functions taken from the
+  gwlb-metaphor-gateway-sar.yml   metaphor-gateway-manager serverless application
 terraform/
-  modules/instance      Single NAT instance (optional Cloudflare WARP egress)
-  modules/gwlb          GWLB fleet
-  examples/             single-instance, multi-az, eip, gwlb, cloudflare-warp
+  modules/nat      modules/gwlb       Deploy a template as a stack
+  examples/nat     examples/gwlb      Build a VPC and a gateway in it
 ```
 
-## How it works
+The templates are generated from each release and are the ones Marketplace
+buyers receive. The first line of each names its release. Do not edit them: send
+changes through an issue.
 
-- **eBPF datapath.** NAT is implemented entirely in eBPF TC programs: address and port translation, checksum rewrite, TCP state tracking, and IP fragment handling happen per packet in the kernel. The appliance deliberately bypasses netfilter connection tracking for forwarded traffic, so there is no conntrack table to size or exhaust. iptables is present only for forwarding policy and routing marks; it performs no NAT.
-- **Gateway Load Balancer integration.** The gateway acts as a GWLB target, decapsulating and re-encapsulating GENEVE (UDP 6081) with GWLB flow cookies preserved per connection, so return traffic follows the correct path. VNI and GWLB endpoint addresses are detected automatically.
-- **Flow-state gossip.** Instances in the same AZ replicate GWLB flow-cookie state to each other over HMAC-authenticated UDP (port 7470 by default). When an instance is replaced during a rolling update, its successor already holds the flow cookies needed to keep return-path encapsulation working for flows the GWLB re-routes to it. Gossip preserves GWLB return-path continuity; it does not transfer NAT port mappings, so connections that were translated through a terminated instance still need to reconnect.
-- **Health API.** Each instance serves HTTP `GET /health` on port 8080. This is a liveness probe: it returns 200 while `flowd` is running, and GWLB health checks fail when the process or instance is down, which triggers replacement by the Auto Scaling group.
-- **Observability.** Each instance serves local health and gossip status endpoints on port 8080. The gateway can also publish NAT metrics to CloudWatch and stream live per-flow traffic data to a monitoring dashboard; both need IAM permissions and configuration that the templates in this repository intentionally leave out to stay minimal.
-- **Version management.** Launch templates resolve the AMI through the AWS-managed SSM parameter path `/aws/service/marketplace/prod-34beghzp66pd4/latest` (or a pinned version such as `1.4.0`), so new instances pick up the published AMI without you tracking AMI IDs per region.
+## Before you start
 
-## Compared to AWS NAT Gateway
+Subscribe to [Metaphor Gateway on AWS Marketplace](https://aws.amazon.com/marketplace/search/results?searchTerms=Metaphor+Gateway).
+The subscription is what lets your account launch the AMI. Without it the stack
+fails when it first launches an instance.
 
-Reasons to use Metaphor Gateway:
+## Which one
 
-- **Cost model.** AWS NAT Gateway bills per hour and per GB of data processed, per gateway. Metaphor Gateway is an EC2 instance: you pay the instance hourly rate and standard data transfer, with no per-GB processing charge. For workloads that move a lot of data through NAT, the per-GB charge usually dominates; check current AWS pricing for your region to compare.
-- **Visibility.** AWS NAT Gateway exposes CloudWatch metrics and VPC Flow Logs, but no per-connection, real-time view. Metaphor Gateway provides connection-level NAT statistics, a queryable stats API on the instance, and a live traffic dashboard.
-- **Control.** You choose the instance type and count, can pin or pool egress Elastic IPs, get OS access for inspection, and can optionally route egress through a Cloudflare WARP Connector tunnel.
+| You want | Use |
+|---|---|
+| One stable egress address, smallest cost, a short gap when the gateway is replaced | `nat` |
+| No single point of failure, a gateway and an egress address in every Availability Zone | `gwlb` |
 
-Reasons to use AWS NAT Gateway instead, stated plainly:
+**NAT.** One gateway in an Auto Scaling group of one. Your private route tables
+and the Elastic IP point at a network interface that belongs to the stack, not
+to the instance. When the instance is replaced, for a failure or an update, the
+interface moves to the new one. Routes and the egress address never change.
+Expect egress to stop for under a minute during a replacement.
 
-- It is fully managed: no instances, AMI versions, or Auto Scaling groups to think about.
-- It scales transparently with no capacity planning.
-- Its operational surface is effectively zero. Metaphor Gateway reduces operations to template parameters and automated rolling updates, but you still own an ASG and an EC2 fleet.
+**Gateway Load Balancer.** An Auto Scaling group of gateways behind a Gateway
+Load Balancer, with an endpoint in each Availability Zone. A zone's traffic
+stays in its zone, so each zone needs at least one gateway. Updates replace the
+fleet by rolling instance refresh.
 
-## Compared to a self-managed NAT instance
+## Terraform
 
-- **Maintained AMI.** New versions are published to the Marketplace; the templates can pin a version or track `latest` and roll the fleet automatically. You do not maintain your own image pipeline or patch schedule for the NAT function.
-- **eBPF instead of iptables MASQUERADE.** No netfilter NAT, no conntrack table tuning, no rule sets that grow over time. Port allocation, per-source connection limits, and idle timeouts are handled by the datapath, and port exhaustion drops packets safely and is surfaced as a counter rather than failing silently.
-- **GWLB and health-checked failover built in.** A DIY NAT instance typically needs hand-rolled failover (route table swap scripts or ENI moves) that drops connections and takes seconds to minutes. The GWLB template gives you target health checks, multi-AZ deployment, and ASG-driven replacement.
-- **Flow-state sync.** DIY NAT instances have no state replication, so any replacement abruptly breaks the GWLB return path for in-flight flows. Gossip keeps GWLB flow-cookie state alive across instance replacement so scale-in and rolling refreshes do not blackhole re-routed flows.
-- **Plain configuration.** All boot-time configuration is key=value lines in EC2 user data; no SSH session or config management required.
-
-## Getting started
-
-1. Subscribe to Metaphor Gateway on the AWS Marketplace. Subscribing is what allows your account to launch the AMI and resolve the SSM parameter path.
-2. Deploy one of the templates or Terraform examples.
-
-CloudFormation, single instance:
+Each example builds its own VPC and applies with no input.
 
 ```sh
-aws cloudformation deploy \
-  --template-file cloudformation/single-instance.yml \
-  --stack-name metaphor-gateway \
-  --parameter-overrides \
-      VpcId=vpc-0123456789abcdef0 \
-      VpcCidr=10.0.0.0/16 \
-      PublicSubnetId=subnet-0123456789abcdef0 \
-      PrivateRouteTableIds=rtb-0123456789abcdef0
-```
-
-The `gwlb.yml` template additionally needs `--capabilities CAPABILITY_IAM` for the instance role and the Lambda roles it creates; the single-instance and multi-az templates create no IAM resources.
-
-See the Parameters section of each template for the full list, including instance type, gateway version, and EIP options.
-
-Terraform, single instance:
-
-```sh
-cd terraform/examples/single-instance
+cd terraform/examples/nat        # or terraform/examples/gwlb
 terraform init
 terraform apply
 ```
 
-In both cases the AMI is resolved automatically from `/aws/service/marketplace/prod-34beghzp66pd4/latest`. Set the gateway version parameter to a published version label (for example `1.4.0`) to pin a specific release for reproducible rollouts.
-
-## Choosing a deployment option
-
-| Scenario | Use | Notes |
-|---|---|---|
-| Single AZ, dev/test, smallest footprint | `cloudformation/single-instance.yml` or `terraform/modules/instance` | One instance, one route. No HA: if the instance fails, egress stops until it is replaced. |
-| Multi-AZ, cost-conscious | `cloudformation/multi-az.yml` | One instance per AZ with zonal routing, so each AZ keeps its own egress path and avoids cross-AZ data charges. No automatic instance replacement: a failed instance needs manual or external remediation. |
-| Production HA | `cloudformation/gwlb.yml` or `terraform/modules/gwlb` | Auto Scaling group behind a Gateway Load Balancer with health-checked failover, per-AZ GWLB endpoints, and zero-downtime rolling updates via gossip. Adds the GWLB hourly and endpoint cost on top of the instances. |
-| Egress through Cloudflare | `cloudformation/cloudflare-warp.yml` or `terraform/examples/cloudflare-warp` | Single instance that tunnels egress through a Cloudflare Connector (WARP). Token read from an SSM SecureString. See "Cloudflare WARP egress" below. |
-
-The CloudFormation templates use the `AWS::LanguageExtensions` transform (`Fn::ForEach`) so they take lists rather than a fixed, numbered set of subnets. `single-instance.yml` accepts any number of route tables in `PrivateRouteTableIds`. The `multi-az.yml` and `gwlb.yml` templates take one entry per AZ across parallel lists: `AvailabilityZoneIndexes` (`0,1` for two AZs, `0,1,2` for three) drives the loop, and the subnet and route-table lists are read by position, so all three lists must be the same length. The Terraform modules take ordinary lists and need no index parameter.
-
-In the GWLB deployment, cross-zone load balancing is disabled by design: traffic entering an endpoint in one AZ only reaches gateway instances in that AZ. This keeps egress IPs per-AZ, avoids cross-AZ data transfer charges, and contains failure domains.
-
-## Elastic IP strategies
-
-Egress IP behavior is a deployment choice:
-
-- **Ephemeral.** Instances allocate an EIP at launch and release it at termination. Simplest option when no external party allowlists your egress IPs.
-- **Stable.** The single-instance and multi-az templates can attach a specific EIP allocation you provide, so the egress IP survives instance replacement.
-
-The GWLB template manages a per-AZ EIP pool through its `EipsPerAz` parameter:
-
-- `0`: ephemeral. Every instance gets a fresh auto-allocated EIP; egress IPs change on every refresh.
-- `1`: one stable IP per AZ. During a rolling replacement the new instance briefly uses a transient EIP (about 1-2 minutes) before the stable IP moves to it.
-- `2` or more: a strict allowlist pool. You supply `EipsPerAz * number of AZs` allocation IDs; instances only ever use IPs from the pool, so the set of possible egress IPs is exactly what you allowlist. Size the pool to the peak instance count per AZ during a rolling refresh (typically 2).
-
-## Cloudflare WARP egress
-
-The gateway can route egress through a Cloudflare Connector (WARP) tunnel rather than straight to the internet gateway, so outbound traffic exits via Cloudflare's network. `cloudformation/cloudflare-warp.yml` and `terraform/examples/cloudflare-warp` show this for a single instance.
-
-The Connector token is sensitive, so it is read at boot from an SSM SecureString parameter you create beforehand rather than embedded in the template:
+To watch it work, add a small instance in the private subnet that can only
+reach Systems Manager through the gateway:
 
 ```sh
-aws ssm put-parameter --type SecureString \
-  --name /metaphor-gateway/warp-token --value <connector-token>
+terraform apply -var create_test_workload=true
+terraform output test_command    # run it: it prints the workload's egress address
 ```
 
-You then pass that parameter's name to the deployment. The instance is given a minimal instance profile that can read and decrypt it (`ssm:GetParameter` plus `kms:Decrypt` scoped to the SSM service), reads the token at boot, and registers the Connector. RFC1918 and link-local ranges are excluded from the tunnel, so VPC, IMDS, and SSM management traffic stay local. A public subnet and public IP are still needed for the boot-time token fetch and to reach Cloudflare's edge before the tunnel is up.
+To use a module in your own VPC:
 
-For a Gateway Load Balancer fleet, Cloudflare supports a split-brain mode where GWLB health-check traffic returns to the load balancer (so auto scaling keeps working) while user traffic exits the tunnel. To use it, add the same `WARP_TOKEN_SSM` wiring and instance-role permission to `gwlb.yml`, plus `CLOUDFLARE_ENABLED=true` in the launch template user data.
+```hcl
+module "gateway" {
+  source = "github.com/metaphor-cloud/metaphor-gateway//terraform/modules/nat"
 
-## Requirements and notes
+  name                    = "egress"
+  vpc_id                  = aws_vpc.main.id
+  public_subnet_id        = aws_subnet.public.id
+  private_route_table_ids = [aws_route_table.private.id]
+}
+```
 
-- **Instance types.** ARM64 (Graviton) only: t4g.nano through t4g.large, c6g and c7g medium through xlarge. The templates default to t4g.small.
-- **IMDSv2.** The launch configurations enforce IMDSv2 (`HttpTokens: required`).
-- **Source/destination check.** Must be disabled for a NAT instance; the templates handle this on the relevant ENIs.
-- **Health API.** HTTP on port 8080, path `/health`, used by GWLB target group health checks. It also exposes `/gossip/peers` and, when an API secret is configured, authenticated NAT statistics endpoints under `/api/v1/`.
-- **Shell access.** The single-instance and multi-az templates attach no instance profile; the GWLB template attaches a minimal gossip-only role and the Cloudflare template a token-read-only role. If you want SSM Session Manager access, add the `AmazonSSMManagedInstanceCore` managed policy to an instance profile (creating one for single-instance and multi-az, or extending the existing role for gwlb and cloudflare-warp); otherwise use an SSH key of your own.
-- **Gossip.** UDP port 7470 between instances in the same AZ, authenticated with an HMAC key stored as an SSM SecureString. The GWLB template creates the key and security group rule for you.
-- **IPv4 only.** The gateway performs IPv4 NAT. IPv6 traffic is not translated or monitored; do not route IPv6 through the appliance.
-- **GENEVE.** Standard GENEVE on UDP 6081 with roughly 50-70 bytes of encapsulation overhead; account for this in MTU planning on the GWLB path.
+The private route tables must have no `0.0.0.0/0` route: the stack adds it. The
+modules create a CloudFormation stack, and a small S3 bucket that holds the
+template, because CloudFormation takes a template of this size only from S3.
+Every template parameter is a module variable. OpenTofu works the same way.
 
-## License and support
+## CloudFormation
 
-The product is licensed through your AWS Marketplace subscription; see the Marketplace listing for terms. For product support, use the support contact on the AWS Marketplace listing. For problems with the templates and modules in this repository, open a GitHub issue.
+The templates are too large to pass inline, so upload one first:
+
+```sh
+aws s3 cp cloudformation/nat-metaphor-gateway.yml s3://YOUR_BUCKET/
+
+aws cloudformation create-stack \
+  --stack-name egress \
+  --template-url https://YOUR_BUCKET.s3.amazonaws.com/nat-metaphor-gateway.yml \
+  --capabilities CAPABILITY_IAM \
+  --parameters \
+      ParameterKey=VpcId,ParameterValue=vpc-0123456789abcdef0 \
+      ParameterKey=PublicSubnetId,ParameterValue=subnet-0123456789abcdef0 \
+      ParameterKey=PrivateRouteTable1,ParameterValue=rtb-0123456789abcdef0
+```
+
+The `-sar` templates deploy the same gateway with its Lambda functions coming
+from the published [metaphor-gateway-manager](https://github.com/metaphor-cloud/metaphor-gateway-manager)
+application. Use them when you fold the gateway into your own templates. They
+also need `CAPABILITY_AUTO_EXPAND`.
+
+## Egress addresses
+
+The NAT template always uses one Elastic IP. Give it an existing allocation with
+`EipAllocationId`, or leave that empty and it allocates one.
+
+The load balancer template takes `EipsPerAz`:
+
+- `1`: one stable address per zone. During an update the replacement uses a
+  temporary address for a minute or two, then takes over the stable one.
+- `2` or more: a fixed pool per zone. Gateways only ever use addresses from the
+  pool, so the pool is exactly what a third party must allow.
+- `0`: no Elastic IPs. Gateways use auto-assigned public addresses, which change
+  on every replacement. The public subnets must assign public addresses on launch.
+
+## Versions and updates
+
+`GatewayVersion` chooses the AMI:
+
+- `latest`: the newest published release.
+- `stable`: the newest release that stayed the latest for two days.
+- a version such as `1.0.18`: that release, until you change it.
+
+With `latest` or `stable`, the stack checks for a newer AMI on a schedule
+(`UpdateCheckSchedule`, daily by default) and replaces the gateways by instance
+refresh. Set `AutoUpdateEnabled` to `false` to update only when you choose. Set
+`UpdateNotificationEmail` to hear about each replacement.
+
+## The dashboard
+
+Each gateway reports to the Metaphor dashboard: fleet health, egress and cost by
+workload, connection history and events. Connection receipts stay on the
+gateway, and the dashboard reads them on demand. `ShipConnectionReceipts` copies
+failed connections, or all of them, to the dashboard as well.
+
+Gateway metrics and logs also go to CloudWatch in your account unless
+`EnableCloudWatch` is `false`.
+
+## Cloudflare
+
+A gateway can register as a Cloudflare WARP connector. Egress then leaves
+through Cloudflare, and Zero Trust clients can reach the subnets the connector
+advertises. Traffic to AWS services in the gateway's region still goes direct.
+
+1. In your Cloudflare account, create one high-availability WARP connector for
+   each Availability Zone and give it that zone's subnets as routes. A connector
+   that is not high-availability accepts one registration, and a replacement
+   gateway cannot take its place.
+2. Store each connector's token as an SSM SecureString named
+   `<prefix>/<availability zone>`, for example `/egress/cloudflare/us-east-1a`.
+3. Pass the prefix as `WarpTokenParameterPrefix` (`warp_token_parameter_prefix`).
+
+A zone with no token runs as plain NAT. Do not use a `t4g.nano` with Cloudflare:
+the template refuses it, because the client does not fit in its memory.
+
+## Notes
+
+- **Instance types.** Graviton only: `t4g.nano` to `t4g.large`, and `c6g` and
+  `c7g` from `medium` to `xlarge`. The default is `t4g.small`.
+- **Shell access.** There is no SSH, and the Systems Manager agent is off. Set
+  `EnableSsmAgent` to `true` to allow Session Manager, which gives a root shell
+  to anyone in the account who may start a session.
+- **Connection limits.** One source address may hold 4,096 connections by
+  default (`MaxConnectionsPerSource`). The connection table is sized from
+  instance memory (`MaxConnections`).
+- **Security tooling.** The gateway can ship connection records, events and
+  logs to a Splunk-compatible HTTP Event Collector or a syslog collector, and can
+  install the Huntress agent. See the `Siem` and `Huntress` parameters.
+- **IPv4 only.** Do not route IPv6 through the gateway.
+
+## Support
+
+The product is licensed through your AWS Marketplace subscription. For product
+support use the contact on the listing. For a problem with these templates or
+modules, open an issue here.

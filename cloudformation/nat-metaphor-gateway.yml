@@ -1,0 +1,2397 @@
+# Metaphor Gateway: NAT gateway (one gateway, no load balancer).
+# Generated from release v1.0.18. Do not edit: the next release overwrites this file.
+#
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Network by Metaphor (NAT Only) - eBPF NAT gateway without Gateway Load Balancer.
+  Private route tables and the Elastic IP point at one persistent network
+  interface that an Auto Scaling group of one moves between gateway instances on
+  replacement. For high availability across multiple AZs, use the full GWLB
+  template instead.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network Configuration
+        Parameters:
+          - VpcId
+          - PublicSubnetId
+      - Label:
+          default: Private Subnet Routing
+        Parameters:
+          - PrivateRouteTable1
+          - PrivateRouteTable2
+          - PrivateRouteTable3
+          - PrivateRouteTable4
+          - PrivateRouteTable5
+          - PrivateRouteTable6
+      - Label:
+          default: Elastic IP
+        Parameters:
+          - EipAllocationId
+      - Label:
+          default: Instance Configuration
+        Parameters:
+          - GatewayVersion
+          - InstanceType
+      - Label:
+          default: Monitoring & Logging
+        Parameters:
+          - EnableCloudWatch
+          - LogRetentionDays
+      - Label:
+          default: Optional Integrations
+        Parameters:
+          - WarpTokenParameterPrefix
+          - WarpClientCidrs
+          - EnableWarpIngressSnat
+          - ShipConnectionReceipts
+      - Label:
+          default: SIEM Log Shipping (Huntress Managed SIEM or any HEC / syslog receiver)
+        Parameters:
+          - SiemHecTokenParameter
+          - SiemHecUrl
+          - SiemSyslogTarget
+          - SiemSources
+          - HuntressAccountKeyParameter
+          - HuntressOrganizationKey
+          - HuntressAgentTags
+      - Label:
+          default: Connection Limits (advanced)
+        Parameters:
+          - MaxConnectionsPerSource
+          - MaxConnections
+      - Label:
+          default: Support Access
+        Parameters:
+          - EnableSsmAgent
+      - Label:
+          default: Automatic Updates (only applies when Gateway Version is 'latest' or 'stable')
+        Parameters:
+          - AutoUpdateEnabled
+          - UpdateCheckSchedule
+          - UpdateNotificationEmail
+    ParameterLabels:
+      VpcId:
+        default: VPC
+      PublicSubnetId:
+        default: Public Subnet for NAT Instance
+      PrivateRouteTable1:
+        default: Private Route Table 1 (required)
+      PrivateRouteTable2:
+        default: Private Route Table 2 (optional)
+      PrivateRouteTable3:
+        default: Private Route Table 3 (optional)
+      PrivateRouteTable4:
+        default: Private Route Table 4 (optional)
+      PrivateRouteTable5:
+        default: Private Route Table 5 (optional)
+      PrivateRouteTable6:
+        default: Private Route Table 6 (optional)
+      EipAllocationId:
+        default: Existing EIP Allocation ID (optional)
+      GatewayVersion:
+        default: Network by Metaphor Version
+      InstanceType:
+        default: NAT Instance Type
+      EnableCloudWatch:
+        default: Enable CloudWatch Metrics & Logs
+      LogRetentionDays:
+        default: Log Retention (Days)
+      WarpTokenParameterPrefix:
+        default: Cloudflare Connector Token SSM Prefix
+      WarpClientCidrs:
+        default: Cloudflare WARP Client CIDRs
+      EnableWarpIngressSnat:
+        default: Show workloads the gateway address for inbound WARP traffic
+      ShipConnectionReceipts:
+        default: Copy Connection Receipts to Scry
+      SiemHecTokenParameter:
+        default: HEC Token SSM Parameter
+      SiemHecUrl:
+        default: HEC Endpoint URL
+      SiemSyslogTarget:
+        default: Syslog Collector
+      SiemSources:
+        default: Records to Ship
+      HuntressAccountKeyParameter:
+        default: Huntress Account Key SSM Parameter
+      HuntressOrganizationKey:
+        default: Huntress Organization Key
+      HuntressAgentTags:
+        default: Huntress Agent Tags
+      MaxConnectionsPerSource:
+        default: Most Connections per Source Address
+      MaxConnections:
+        default: Connection Table Size
+      EnableSsmAgent:
+        default: Enable SSM Agent (remote shell access)
+      AutoUpdateEnabled:
+        default: Auto-roll to new AMIs (latest or stable)
+      UpdateCheckSchedule:
+        default: Update Check Frequency
+      UpdateNotificationEmail:
+        default: Update Notification Email
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC where the NAT instance will be deployed.
+
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      Public subnet with an internet gateway route. The NAT instance will be
+      launched here with source/dest check disabled.
+
+  PrivateRouteTable1:
+    Type: String
+    Description: >-
+      Route table ID for the first private subnet. A 0.0.0.0/0 route pointing
+      to the NAT instance will be added.
+    AllowedPattern: 'rtb-[a-z0-9]+'
+    ConstraintDescription: Must be a valid route table ID (e.g. rtb-abc123).
+
+  PrivateRouteTable2:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional second route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable3:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional third route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable4:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional fourth route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable5:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional fifth route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  PrivateRouteTable6:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional sixth route table for a private subnet.
+    AllowedPattern: '(rtb-[a-z0-9]+)?'
+    ConstraintDescription: Must be a valid route table ID or empty.
+
+  EipAllocationId:
+    Type: String
+    Default: ''
+    AllowedPattern: '(eipalloc-[0-9a-f]{8}([0-9a-f]{9})?)?'
+    ConstraintDescription: Must be an Elastic IP allocation ID (eipalloc-...) or empty.
+    Description: >-
+      Optional existing Elastic IP allocation ID (e.g. eipalloc-abc123) for the
+      gateway's stable public address. Leave empty to allocate a new EIP. An EIP
+      is always used: egress leaves by a persistent secondary network interface,
+      and AWS never auto-assigns a public IP to one.
+
+  GatewayVersion:
+    Type: String
+    Default: latest
+    AllowedPattern: '^(latest|[0-9A-Za-z][0-9A-Za-z._-]*)$'
+    Description: >-
+      Network by Metaphor version to run. Use 'latest' to always launch the newest
+      published AMI (resolved from AWS Marketplace at instance launch time),
+      'stable' for the newest version that stayed the latest for 2 days without
+      a newer one replacing it (production trailing test and dev), or pin to a
+      specific published version (e.g. 1.4.0) for reproducible deploys.
+      The instance resolves
+      resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/<this value> - so the
+      value must be 'latest', 'stable' or a version label the seller has
+      published; 'stable' instead resolves /flow/<stack name>/stable-ami, which
+      the stack keeps up to date. Changing
+      a pinned version replaces the NAT instance.
+
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues:
+      - t4g.nano
+      - t4g.micro
+      - t4g.small
+      - t4g.medium
+      - t4g.large
+      - c6g.medium
+      - c6g.large
+      - c6g.xlarge
+      - c7g.medium
+      - c7g.large
+      - c7g.xlarge
+    Description: >-
+      EC2 instance type (ARM64/Graviton).
+      t4g.small handles most workloads; t4g.medium for up to 9.5 Gbps.
+
+  EnableCloudWatch:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Publish NAT metrics and logs to CloudWatch.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues:
+      - 1
+      - 3
+      - 7
+      - 14
+      - 30
+      - 60
+      - 90
+      - 180
+      - 365
+    Description: Number of days to retain CloudWatch logs.
+
+  WarpTokenParameterPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '(/[a-zA-Z0-9_.\-/]+[^/])?'
+    ConstraintDescription: Must be an SSM parameter path starting with / and without a trailing slash, or empty.
+    Description: >-
+      SSM parameter PREFIX holding the per-AZ Cloudflare Connector tokens for
+      DDoS-protected egress and WARP ingress to your advertised subnets (leave
+      empty to disable). There is one HA connector per availability zone, each
+      advertising only that AZ's subnets, which keeps ingress and egress in-AZ
+      and avoids asymmetric routing. Each gateway resolves its own AZ and reads
+      <prefix>/<az-name>, e.g. /flow/prod/cloudflare-connector/ap-southeast-2a.
+      Populate it with scripts/cf-connector-provision.sh. An AZ with no token
+      stays NAT-only rather than registering another AZ's connector.
+
+  WarpClientCidrs:
+    Type: String
+    Default: '100.96.0.0/12'
+    AllowedPattern: '(((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])(,((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9]))*)?'
+    ConstraintDescription: Comma-separated IPv4 CIDRs with no spaces (for example 100.96.0.0/12), or empty.
+    Description: >-
+      Comma-separated CIDRs that Cloudflare WARP clients source from. Replies
+      from your workloads to these ranges bypass SNAT, so the client sees the
+      workload's real address and inbound connections to your advertised subnets
+      complete. Only consulted when a connector token prefix is configured.
+      Change this only if your account uses a non-default client range.
+      IMPORTANT for inbound: with EnableWarpIngressSnat left off, an inbound
+      WARP request reaches your workload with the client's own address as the
+      source, so workload security groups must allow THESE CIDRs on the ports
+      you expose. Turn EnableWarpIngressSnat on to allow the gateway instead.
+
+  EnableWarpIngressSnat:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Substitute the gateway's own address as the source of inbound WARP
+      requests, so your workloads see one fixed address instead of anywhere in
+      WarpClientCidrs and their security groups can allow the gateway rather
+      than the whole client range. OFF by default because it changes what your
+      workloads observe: with it on, allow the gateway's private address on the
+      ports you expose; with it off, allow WarpClientCidrs. Replies to the
+      client are unaffected either way and still carry the workload's real
+      address. Turn this on if you cannot predict which client addresses will
+      reach your workloads, and off if anything downstream authorises or logs
+      by WARP client address. Only consulted when a connector token prefix is
+      configured.
+
+  ShipConnectionReceipts:
+    Type: String
+    Default: 'Off'
+    AllowedValues:
+      - 'Off'
+      - 'Failures'
+      - 'All'
+    Description: >-
+      Which per-connection receipts the gateways copy to Scry. Every gateway
+      keeps its receipts in its own database and sends Scry only counts; Scry
+      reads the receipts from the gateway when someone searches, so they stay
+      in this account and go with an instance when it is replaced. Failures
+      also copies the connections that did not end cleanly, All copies every
+      receipt, so they outlive the instance and are searchable while it is
+      offline.
+
+  SiemHecTokenParameter:
+    Type: String
+    Default: ''
+    AllowedPattern: '(/[a-zA-Z0-9_.\-/]+[^/])?'
+    ConstraintDescription: Must be an SSM parameter name starting with / and without a trailing slash, or empty.
+    Description: >-
+      Name of an SSM SecureString holding an HTTP Event Collector token (leave
+      empty to disable). With it set, every gateway ships its connection
+      records, security events and service logs to the HEC endpoint below as
+      ECS-shaped JSON. For Huntress Managed SIEM create the token under SIEM >
+      Source Management > Add HEC, and store it with
+      `aws ssm put-parameter --type SecureString`.
+
+  SiemHecUrl:
+    Type: String
+    Default: 'https://hec.huntress.io/services/collector'
+    AllowedPattern: 'https://[^\s]+'
+    ConstraintDescription: Must be an https:// URL.
+    Description: >-
+      Splunk-compatible HEC endpoint. The default is Huntress Managed SIEM's.
+      Only used when a HEC token parameter is set.
+
+  SiemSyslogTarget:
+    Type: String
+    Default: ''
+    AllowedPattern: '((udp|tcp)://[a-zA-Z0-9.\-]+(:[0-9]{1,5})?)?'
+    ConstraintDescription: Must be udp://host[:port] or tcp://host[:port], or empty.
+    Description: >-
+      Syslog collector for RFC 5424 records, e.g. udp://10.0.1.20:514 for a
+      Huntress agent in syslog-collector mode (leave empty to disable). The
+      collector must be reachable from the gateway inside your network:
+      Huntress does not accept encrypted syslog, so records travel in clear
+      text. Port 514 when none is given.
+
+  SiemSources:
+    Type: String
+    Default: 'connections,events,journal'
+    AllowedPattern: '(connections|events|journal)(,(connections|events|journal))*'
+    ConstraintDescription: A comma-separated list of connections, events and journal.
+    Description: >-
+      Which records the HEC and syslog sinks receive. connections is one record
+      per connection start and end (5-tuple, NAT translation, bytes, packets)
+      and is by far the largest; events is the gateway's security and lifecycle
+      events; journal is the gateway's service logs. Huntress bills each HEC
+      source against a monthly ingest allowance.
+
+  HuntressAccountKeyParameter:
+    Type: String
+    Default: ''
+    AllowedPattern: '(/[a-zA-Z0-9_.\-/]+[^/])?'
+    ConstraintDescription: Must be an SSM parameter name starting with / and without a trailing slash, or empty.
+    Description: >-
+      Name of an SSM SecureString holding your Huntress account key (leave
+      empty to skip). With it and an organization key set, every gateway
+      installs the Huntress agent on first boot, which then collects the
+      gateway's logs for Huntress itself. Huntress requires 2 GB of RAM for the
+      agent, so this needs t4g.small or larger. Each replaced instance
+      registers as a new agent.
+
+  HuntressOrganizationKey:
+    Type: String
+    Default: ''
+    AllowedPattern: '[a-zA-Z0-9_.\-]*'
+    ConstraintDescription: Letters, digits, '.', '_' and '-' only.
+    Description: >-
+      The Huntress organization the gateway agents join. Required with the
+      account key parameter.
+
+  HuntressAgentTags:
+    Type: String
+    Default: ''
+    AllowedPattern: '[a-zA-Z0-9_.,\-]*'
+    ConstraintDescription: A comma-separated list of tags, letters, digits, '.', '_' and '-'.
+    Description: Optional comma-separated tags for the Huntress agents.
+
+  MaxConnectionsPerSource:
+    Type: String
+    Default: ''
+    AllowedPattern: '[0-9]{0,7}'
+    ConstraintDescription: A whole number, or empty for the default.
+    Description: >-
+      Most connections one source address may hold through the gateway at once.
+      Empty keeps the default, 4096. A source at the limit has its new
+      connections dropped until some of its existing ones close, which stops a
+      single workload exhausting the gateway's ports; the gateway logs and
+      counts every such drop. 0 removes the limit.
+
+  MaxConnections:
+    Type: String
+    Default: ''
+    AllowedPattern: '[0-9]{0,7}'
+    ConstraintDescription: A whole number, or empty for the default.
+    Description: >-
+      Size of the gateway's connection table: how many connections it can
+      translate at once. Empty sizes it from instance memory (10% of RAM,
+      16384 to 524288). Each slot reserves about 440 bytes of kernel memory
+      up front whether used or not (four tables of one entry per slot), so
+      1048576 reserves about 460 MB. Keep it well inside the instance's memory:
+      that memory is not available to anything else on the gateway.
+
+  EnableSsmAgent:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      Run the AWS Systems Manager agent so you can open a shell on the gateway
+      with Session Manager. OFF by default: the image ships the agent masked so
+      the gateway does not run a remote-exec root agent unless you ask it to.
+      Turning this on grants a root shell to any principal in this account
+      holding ssm:StartSession or ssm:SendCommand on the instance, so scope
+      those permissions before enabling it. Nothing else about the gateway
+      changes, and no reboot is needed beyond the instance replacement this
+      parameter triggers. Enable it when you need to diagnose the gateway from
+      the inside - routing, tunnel state, interface configuration - and turn it
+      back off afterwards.
+
+  AutoUpdateEnabled:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      When Gateway Version is 'latest' or 'stable', periodically check for a
+      newer AMI on that channel and replace the gateways by instance refresh.
+      Ignored when a specific version is pinned (pinned versions only change on
+      a stack update). With 'stable' and this off, stable is fixed when the
+      stack is created.
+
+  UpdateCheckSchedule:
+    Type: String
+    Default: 'rate(1 day)'
+    AllowedPattern: 'rate\([1-9][0-9]* (minute|minutes|hour|hours|day|days)\)|cron\([0-9A-Za-z*?/,#L-]+( [0-9A-Za-z*?/,#L-]+){5}\)'
+    ConstraintDescription: 'An EventBridge schedule, for example rate(1 day), rate(12 hours) or cron(0 2 * * ? *).'
+    Description: >-
+      How often to check for a newer 'latest' AMI. Use EventBridge schedule syntax:
+      rate(1 day), rate(12 hours), or cron(0 2 * * ? *).
+
+  UpdateNotificationEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '([A-Za-z0-9._%+-]+@[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,})?'
+    ConstraintDescription: Must be an email address with no spaces, or empty.
+    Description: >-
+      Email address notified when the NAT instance is replaced for a new AMI.
+      Leave empty to skip. You will receive an SNS confirmation email after deploying.
+
+Rules:
+  WarpNeedsMoreThanNano:
+    RuleCondition: !Not [!Equals [!Ref WarpTokenParameterPrefix, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref InstanceType, t4g.nano]]
+        AssertDescription: >-
+          The Cloudflare WARP connector needs more memory than a t4g.nano has.
+          Choose t4g.micro or larger, or leave WarpTokenParameterPrefix empty.
+
+  HuntressAgentNeedsTwoGiB:
+    RuleCondition: !Not [!Equals [!Ref HuntressAccountKeyParameter, '']]
+    Assertions:
+      - Assert: !Not [!Contains [[t4g.nano, t4g.micro], !Ref InstanceType]]
+        AssertDescription: >-
+          The Huntress agent needs 2 GB of RAM. Choose t4g.small or larger, or
+          leave HuntressAccountKeyParameter empty.
+      - Assert: !Not [!Equals [!Ref HuntressOrganizationKey, '']]
+        AssertDescription: HuntressOrganizationKey is required with HuntressAccountKeyParameter.
+  HuntressOrganizationKeyNeedsAccountKey:
+    RuleCondition: !Not [!Equals [!Ref HuntressOrganizationKey, '']]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref HuntressAccountKeyParameter, '']]
+        AssertDescription: HuntressAccountKeyParameter is required with HuntressOrganizationKey.
+
+Conditions:
+  HasWarpToken: !Not [!Equals [!Ref WarpTokenParameterPrefix, '']]
+  HasSiemHecToken: !Not [!Equals [!Ref SiemHecTokenParameter, '']]
+  HasHuntressAgent: !Not [!Equals [!Ref HuntressAccountKeyParameter, '']]
+  CloudWatchEnabled: !Equals [!Ref EnableCloudWatch, 'true']
+  CreateEip: !Equals [!Ref EipAllocationId, '']
+  UseExistingEip: !Not [!Equals [!Ref EipAllocationId, '']]
+  HasRT2: !Not [!Equals [!Ref PrivateRouteTable2, '']]
+  HasRT3: !Not [!Equals [!Ref PrivateRouteTable3, '']]
+  HasRT4: !Not [!Equals [!Ref PrivateRouteTable4, '']]
+  HasRT5: !Not [!Equals [!Ref PrivateRouteTable5, '']]
+  HasRT6: !Not [!Equals [!Ref PrivateRouteTable6, '']]
+  UsesLatest: !Equals [!Ref GatewayVersion, 'latest']
+  UsesStable: !Equals [!Ref GatewayVersion, 'stable']
+  AutoRefreshEnabled: !And
+    - !Equals [!Ref AutoUpdateEnabled, 'true']
+    - !Or [!Condition UsesLatest, !Condition UsesStable]
+  HasAmiUpdater: !Or [!Condition AutoRefreshEnabled, !Condition UsesStable]
+  HasUpdateEmail: !And
+    - !Condition AutoRefreshEnabled
+    - !Not [!Equals [!Ref UpdateNotificationEmail, '']]
+
+Resources:
+  NATSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${AWS::StackName} - NAT instance'
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Internet egress for NAT traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-sg'
+
+  FlowInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: FlowAgentLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/*'
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/*:*'
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - ec2:DescribeTags
+                  - ec2:DescribeVolumes
+                Resource: '*'
+              - Effect: Deny
+                Action: logs:CreateLogGroup
+                Resource: '*'
+        - PolicyName: FlowCloudWatchMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace:
+                      - Flow/NAT
+                      - CWAgent
+        - PolicyName: FlowGossip
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+        - PolicyName: FlowWorkloadDiscovery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeInstances
+                  - ecs:ListClusters
+                  - ecs:ListServices
+                  - ecs:ListTasks
+                  - ecs:ListContainerInstances
+                  - ecs:ListTagsForResource
+                  - ecs:DescribeTasks
+                  - ecs:DescribeServices
+                  - ecs:DescribeContainerInstances
+                  - ecs:DescribeTaskDefinition
+                Resource: '*'
+        - !If
+          - HasWarpToken
+          - PolicyName: FlowWarpToken
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ssm:GetParameter
+                  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${WarpTokenParameterPrefix}/*'
+          - !Ref 'AWS::NoValue'
+        - !If
+          - HasSiemHecToken
+          - PolicyName: FlowSiemHecToken
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ssm:GetParameter
+                  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SiemHecTokenParameter}'
+          - !Ref 'AWS::NoValue'
+        - !If
+          - HasHuntressAgent
+          - PolicyName: FlowHuntressAccountKey
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - ssm:GetParameter
+                  Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${HuntressAccountKeyParameter}'
+          - !Ref 'AWS::NoValue'
+
+  FlowCutoverSignalPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: FlowCutoverSignal
+      Roles:
+        - !Ref FlowInstanceRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            Condition:
+              StringEquals:
+                aws:ARN: '${ec2:SourceInstanceARN}'
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - metaphor:gateway-state
+
+  FlowInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref FlowInstanceRole
+
+  FlowdLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CloudWatchEnabled
+    Properties:
+      LogGroupName: !Sub '/flow/${AWS::StackName}/nat/flowd'
+      RetentionInDays: !Ref LogRetentionDays
+
+  FlowSystemLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CloudWatchEnabled
+    Properties:
+      LogGroupName: !Sub '/flow/${AWS::StackName}/nat/system'
+      RetentionInDays: !Ref LogRetentionDays
+
+  NatVpcIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref NATSecurityGroup
+      IpProtocol: '-1'
+      SourcePrefixListId: !GetAtt VpcPrefixList.PrefixListId
+      Description: All traffic from VPC (for NAT forwarding)
+
+  NetworkDetailsFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteOwnLogGroup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/lambda/network-details:*'
+        - PolicyName: NetworkDetailsManage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeManagedPrefixLists
+                  - ec2:GetManagedPrefixListEntries
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:CreateManagedPrefixList
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    'aws:RequestTag/metaphor:managed-by': network-details
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    'ec2:CreateAction': CreateManagedPrefixList
+              - Effect: Allow
+                Action:
+                  - ec2:ModifyManagedPrefixList
+                  - ec2:DeleteManagedPrefixList
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    'aws:ResourceTag/metaphor:managed-by': network-details
+
+  NetworkDetailsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/flow/${AWS::StackName}/lambda/network-details'
+      RetentionInDays: 14
+
+  NetworkDetailsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-network-details'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt NetworkDetailsFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref NetworkDetailsLogGroup
+      Timeout: 300
+      Code:
+        ZipFile: |
+          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/network_details.py
+          """Custom resource: a managed prefix list that tracks a VPC's or subnets' CIDRs.
+
+          Security groups can only name an address range, and a CIDR typed into a stack
+          parameter is never checked against the network it describes: a typo, or a VPC
+          that later gains a secondary CIDR, silently widens or narrows every rule that
+          uses it. This resource reads the real ranges from EC2 instead and keeps them in
+          a managed prefix list that the security groups reference.
+
+          Properties (exactly one of VpcId or SubnetIds):
+            VpcId       every IPv4 CIDR block currently associated with the VPC
+            SubnetIds   the IPv4 CIDR block of each subnet (a list, or a comma-separated
+                        string)
+            Name        the prefix list's name
+
+          Optional gateway shape check, for a GWLB stack (CloudFormation Rules cannot count
+          the members of a list, so the count is made here):
+            PublicSubnetIds   the gateway's public subnets, one per AZ
+            DesiredCapacity   the Auto Scaling group's desired size
+            EipsPerAz         Elastic IPs per AZ (0 is single-ENI)
+            EipAllocationIds  the comma-separated Elastic IP pool
+          When PublicSubnetIds is set the resource FAILS, with a Reason that names the
+          numbers, if DesiredCapacity is below the subnet count or a non-empty
+          EipAllocationIds is not EipsPerAz x subnets long. Both mistakes are silent
+          otherwise: an AZ gets no gateway and blackholes its workloads, or an AZ gets a
+          shorter EIP pool than it was promised.
+
+          Returns PrefixListId (also the physical id) and Cidrs, comma-separated. An
+          update rewrites the same list in place, growing it first if needed, so the
+          security groups that reference it are never replaced. Delete removes the list;
+          a failed delete is logged and reported as SUCCESS, because leaving an unused
+          prefix list behind costs nothing and must not block the stack delete.
+          """
+
+          import json
+          import logging
+          import time
+          import urllib.request
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          # A VPC holds up to five IPv4 CIDR blocks by default. Sizing the list to that
+          # up front means a VPC that gains a block later only needs its entries changed.
+          VPC_MIN_ENTRIES = 5
+          # Every list this creates carries this tag, so the function's IAM policy can
+          # allow modify and delete on its own lists and nothing else.
+          MANAGED_TAG = {"Key": "metaphor:managed-by", "Value": "network-details"}
+          POLL_SECONDS = 2
+          POLL_ATTEMPTS = 60
+
+
+          # The CloudFormation response goes to a presigned URL. A slow or failing PUT must
+          # neither hang the function nor be retried forever, or the stack waits out the
+          # custom resource's own timeout (an hour). Worst case here is
+          # SEND_ATTEMPTS * SEND_TIMEOUT_SECONDS + the backoffs, which the templates'
+          # function Timeout has to exceed (a shape test holds that).
+          SEND_ATTEMPTS = 3
+          SEND_TIMEOUT_SECONDS = 5
+          SEND_BACKOFF_SECONDS = 1
+
+
+          def cfn_send(event, context, status, data=None, physical_id=None, reason=None, sleep=time.sleep):
+              """PUT the response. Returns whether CloudFormation accepted it; never
+              raises, so a failure in an except path cannot become a second failure."""
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or ("See " + context.log_stream_name),
+                  "PhysicalResourceId": physical_id or event.get("PhysicalResourceId", context.log_stream_name),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data or {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, headers={"content-type": ""}, method="PUT")
+              for attempt in range(1, SEND_ATTEMPTS + 1):
+                  try:
+                      with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_SECONDS):
+                          return True
+                  except Exception as e:
+                      logger.error("response to CloudFormation failed (reason=cfn_send_failed attempt=%d/%d): %s: %s",
+                                   attempt, SEND_ATTEMPTS, type(e).__name__, e)
+                      if attempt < SEND_ATTEMPTS:
+                          sleep(SEND_BACKOFF_SECONDS * attempt)
+              return False
+
+
+          class GatewayShapeError(ValueError):
+              """The gateway's sizing parameters contradict each other."""
+
+
+          def check_gateway_shape(props):
+              """Raise GatewayShapeError when the GWLB sizing is inconsistent. A no-op
+              unless PublicSubnetIds is given. EipsPerAz=0 (single-ENI) takes no pool, and
+              an empty EipAllocationIds takes the transient or per-AZ path on purpose."""
+              raw = props.get("PublicSubnetIds") or []
+              if isinstance(raw, str):
+                  raw = raw.split(",")
+              azs = [x.strip() for x in raw if x and x.strip()]
+              if not azs:
+                  return
+              n_az = len(azs)
+
+              desired = props.get("DesiredCapacity")
+              if desired not in (None, "") and int(desired) < n_az:
+                  raise GatewayShapeError(
+                      f"DesiredCapacity is {int(desired)} but there are {n_az} public subnets (one per AZ). The group "
+                      f"places one gateway per AZ and the load balancer does not route across AZs, so an AZ with no "
+                      f"gateway would blackhole its workloads. Set DesiredCapacity to at least {n_az}.")
+
+              ids = [e.strip() for e in (props.get("EipAllocationIds") or "").split(",") if e.strip()]
+              if ids:
+                  per_az = int(props.get("EipsPerAz") or 0)
+                  if len(ids) != per_az * n_az:
+                      raise GatewayShapeError(
+                          f"EipAllocationIds lists {len(ids)} Elastic IPs but EipsPerAz is {per_az} across {n_az} public "
+                          f"subnets, which needs {per_az * n_az}. A short list gives an AZ a smaller pool than "
+                          f"promised. List EipsPerAz x subnets allocation IDs, or leave it empty.")
+
+
+          def subnet_ids(props):
+              raw = props.get("SubnetIds") or []
+              if isinstance(raw, str):
+                  raw = raw.split(",")
+              return [s.strip() for s in raw if s and s.strip()]
+
+
+          def wanted_cidrs(ec2, props):
+              """The CIDRs the list should hold, sorted, plus the size to create it at."""
+              vpc_id = (props.get("VpcId") or "").strip()
+              subnets = subnet_ids(props)
+              if bool(vpc_id) == bool(subnets):
+                  raise ValueError("set exactly one of VpcId or SubnetIds")
+
+              if vpc_id:
+                  vpc = ec2.describe_vpcs(VpcIds=[vpc_id])["Vpcs"][0]
+                  # Only blocks in the associated state are routable. A block being
+                  # disassociated is on its way out and must not stay allowed.
+                  cidrs = [a["CidrBlock"] for a in vpc.get("CidrBlockAssociationSet", [])
+                           if a.get("CidrBlockState", {}).get("State") == "associated"]
+                  floor = VPC_MIN_ENTRIES
+              else:
+                  found = ec2.describe_subnets(SubnetIds=subnets)["Subnets"]
+                  missing = set(subnets) - {s["SubnetId"] for s in found}
+                  if missing:
+                      raise ValueError(f"subnets not found: {', '.join(sorted(missing))}")
+                  cidrs = [s["CidrBlock"] for s in found]
+                  floor = len(subnets)
+
+              cidrs = sorted(set(cidrs))
+              if not cidrs:
+                  raise ValueError("no IPv4 CIDR blocks found")
+              return cidrs, max(floor, len(cidrs))
+
+
+          def wait_settled(ec2, pl_id, sleep=time.sleep):
+              """Wait for the list to leave a *-in-progress state. Raises on a failed one."""
+              for _ in range(POLL_ATTEMPTS):
+                  pl = ec2.describe_managed_prefix_lists(PrefixListIds=[pl_id])["PrefixLists"][0]
+                  state = pl["State"]
+                  if state.endswith("-complete"):
+                      return pl
+                  if state.endswith("-failed"):
+                      raise RuntimeError(f"{pl_id} entered {state}: {pl.get('StateMessage', '')}")
+                  sleep(POLL_SECONDS)
+              raise TimeoutError(f"{pl_id} still {state} after {POLL_ATTEMPTS * POLL_SECONDS}s")
+
+
+          def current_cidrs(ec2, pl_id):
+              entries = ec2.get_managed_prefix_list_entries(PrefixListId=pl_id)["Entries"]
+              return sorted(e["Cidr"] for e in entries)
+
+
+          def create(ec2, name, cidrs, size, sleep=time.sleep):
+              pl = ec2.create_managed_prefix_list(
+                  PrefixListName=name,
+                  AddressFamily="IPv4",
+                  MaxEntries=size,
+                  Entries=[{"Cidr": c} for c in cidrs],
+                  TagSpecifications=[{"ResourceType": "prefix-list", "Tags": [MANAGED_TAG, {"Key": "Name", "Value": name}]}],
+              )["PrefixList"]
+              wait_settled(ec2, pl["PrefixListId"], sleep)
+              logger.info("created %s %s with %s", pl["PrefixListId"], name, cidrs)
+              return pl["PrefixListId"]
+
+
+          def update(ec2, pl_id, name, cidrs, size, sleep=time.sleep):
+              pl = wait_settled(ec2, pl_id, sleep)
+
+              # EC2 refuses a resize and an entry change in the same call, so grow first.
+              if size > pl["MaxEntries"]:
+                  ec2.modify_managed_prefix_list(PrefixListId=pl_id, CurrentVersion=pl["Version"], MaxEntries=size)
+                  pl = wait_settled(ec2, pl_id, sleep)
+                  logger.info("resized %s to %d entries", pl_id, size)
+
+              have = set(current_cidrs(ec2, pl_id))
+              add = sorted(set(cidrs) - have)
+              remove = sorted(have - set(cidrs))
+              if add or remove or pl["PrefixListName"] != name:
+                  kwargs = {"PrefixListId": pl_id, "CurrentVersion": pl["Version"], "PrefixListName": name}
+                  if add:
+                      kwargs["AddEntries"] = [{"Cidr": c} for c in add]
+                  if remove:
+                      kwargs["RemoveEntries"] = [{"Cidr": c} for c in remove]
+                  ec2.modify_managed_prefix_list(**kwargs)
+                  wait_settled(ec2, pl_id, sleep)
+                  logger.info("updated %s: added %s, removed %s", pl_id, add, remove)
+              return pl_id
+
+
+          def delete(ec2, pl_id):
+              try:
+                  ec2.delete_managed_prefix_list(PrefixListId=pl_id)
+                  logger.info("deleted %s", pl_id)
+              except Exception as e:
+                  logger.error("delete %s failed (reason=prefix_list_delete_failed), leaving it: %s: %s",
+                               pl_id, type(e).__name__, e)
+
+
+          def is_prefix_list_id(value):
+              return isinstance(value, str) and value.startswith("pl-")
+
+
+          def handler(event, context, sleep=time.sleep):
+              props = event.get("ResourceProperties", {})
+              physical = event.get("PhysicalResourceId")
+              ec2 = boto3.client("ec2")
+
+              if event["RequestType"] == "Delete":
+                  # A create that failed before a list existed reports the log stream as
+                  # its physical id; there is nothing to delete then.
+                  if is_prefix_list_id(physical):
+                      delete(ec2, physical)
+                  cfn_send(event, context, "SUCCESS")
+                  return
+
+              try:
+                  check_gateway_shape(props)
+                  name = props["Name"]
+                  cidrs, size = wanted_cidrs(ec2, props)
+                  if event["RequestType"] == "Update" and is_prefix_list_id(physical):
+                      pl_id = update(ec2, physical, name, cidrs, size, sleep)
+                  else:
+                      pl_id = create(ec2, name, cidrs, size, sleep)
+                  cfn_send(event, context, "SUCCESS", {"PrefixListId": pl_id, "Cidrs": ",".join(cidrs)}, physical_id=pl_id)
+              except GatewayShapeError as e:
+                  logger.error("gateway shape rejected on %s (reason=gateway_shape_invalid): %s", event["RequestType"], e)
+                  cfn_send(event, context, "FAILED", reason=str(e))
+              except Exception as e:
+                  logger.error("network details %s failed (reason=network_details_error): %s: %s",
+                               event["RequestType"], type(e).__name__, e)
+                  cfn_send(event, context, "FAILED", reason=f"{type(e).__name__}: {e}")
+          # END generated
+
+  VpcPrefixList:
+    Type: Custom::NetworkDetails
+    Properties:
+      ServiceToken: !GetAtt NetworkDetailsFunction.Arn
+      Name: !Sub '${AWS::StackName}-vpc'
+      VpcId: !Ref VpcId
+
+  GossipSecretFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteOwnLogGroup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/lambda/gossip-secret:*'
+        - PolicyName: GossipSecretManage
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+
+  GossipSecretLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/flow/${AWS::StackName}/lambda/gossip-secret'
+      RetentionInDays: 14
+
+  GossipSecretFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-gossip-secret'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt GossipSecretFunctionRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref GossipSecretLogGroup
+      Timeout: 60
+      Code:
+        ZipFile: |
+          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/gossip_secret.py
+          """Custom resource: the gossip HMAC key as an SSM SecureString.
+
+          Create writes a random 32-byte key to ParameterName (and leaves an existing one
+          alone, so a replaced resource keeps the key the running gateways hold). Delete
+          removes it. Update is a no-op. The gateways read it through
+          FLOW_GOSSIP_SECRET_SOURCE=ssm://<ParameterName>.
+          """
+
+          import base64
+          import json
+          import logging
+          import secrets
+          import time
+          import urllib.request
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+
+          # The CloudFormation response goes to a presigned URL. A slow or failing PUT must
+          # neither hang the function nor be retried forever, or the stack waits out the
+          # custom resource's own timeout (an hour). Worst case here is
+          # SEND_ATTEMPTS * SEND_TIMEOUT_SECONDS + the backoffs, which the templates'
+          # function Timeout has to exceed (a shape test holds that).
+          SEND_ATTEMPTS = 3
+          SEND_TIMEOUT_SECONDS = 5
+          SEND_BACKOFF_SECONDS = 1
+
+
+          def cfn_send(event, context, status, data, sleep=time.sleep):
+              """PUT the response. Returns whether CloudFormation accepted it; never
+              raises, so a failure in an except path cannot become a second failure."""
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": "See " + context.log_stream_name,
+                  "PhysicalResourceId": event.get("PhysicalResourceId", context.log_stream_name),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data,
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, headers={"content-type": ""}, method="PUT")
+              for attempt in range(1, SEND_ATTEMPTS + 1):
+                  try:
+                      with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_SECONDS):
+                          return True
+                  except Exception as e:
+                      logger.error("response to CloudFormation failed (reason=cfn_send_failed attempt=%d/%d): %s: %s",
+                                   attempt, SEND_ATTEMPTS, type(e).__name__, e)
+                      if attempt < SEND_ATTEMPTS:
+                          sleep(SEND_BACKOFF_SECONDS * attempt)
+              return False
+
+
+          def handler(event, context):
+              name = event.get("ResourceProperties", {}).get("ParameterName")
+              try:
+                  if not name:
+                      raise ValueError("ParameterName is required")
+                  ssm = boto3.client("ssm")
+                  if event["RequestType"] == "Delete":
+                      try:
+                          ssm.delete_parameter(Name=name)
+                      except ssm.exceptions.ParameterNotFound:
+                          pass
+                  elif event["RequestType"] == "Create":
+                      secret = base64.b64encode(secrets.token_bytes(32)).decode()
+                      try:
+                          ssm.put_parameter(Name=name, Value=secret, Type="SecureString", Overwrite=False)
+                      except ssm.exceptions.ParameterAlreadyExists:
+                          pass
+                  cfn_send(event, context, "SUCCESS", {"ParameterName": name})
+              except Exception as e:
+                  logger.error("gossip secret %s for %s failed (reason=ssm_error): %s: %s",
+                               event["RequestType"], name, type(e).__name__, e)
+                  cfn_send(event, context, "FAILED", {"Error": str(e)})
+          # END generated
+
+  GossipHmacSecret:
+    Type: Custom::GossipSecret
+    Properties:
+      ServiceToken: !GetAtt GossipSecretFunction.Arn
+      ParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
+
+  EgressEni:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      Description: !Sub '${AWS::StackName} NAT egress (moves between gateway instances)'
+      SubnetId: !Ref PublicSubnetId
+      GroupSet:
+        - !Ref NATSecurityGroup
+      SourceDestCheck: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-egress'
+        - Key: metaphor:stack-name
+          Value: !Ref AWS::StackName
+
+  NewEIP:
+    Type: AWS::EC2::EIP
+    Condition: CreateEip
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-nat-eip'
+
+  EIPAssociationNew:
+    Type: AWS::EC2::EIPAssociation
+    Condition: CreateEip
+    Properties:
+      AllocationId: !GetAtt NewEIP.AllocationId
+      NetworkInterfaceId: !Ref EgressEni
+
+  EIPAssociationExisting:
+    Type: AWS::EC2::EIPAssociation
+    Condition: UseExistingEip
+    Properties:
+      AllocationId: !Ref EipAllocationId
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Condition: HasRT2
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute3:
+    Type: AWS::EC2::Route
+    Condition: HasRT3
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable3
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute4:
+    Type: AWS::EC2::Route
+    Condition: HasRT4
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable4
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute5:
+    Type: AWS::EC2::Route
+    Condition: HasRT5
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable5
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  PrivateRoute6:
+    Type: AWS::EC2::Route
+    Condition: HasRT6
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable6
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref EgressEni
+
+  NatLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !If
+          - UsesStable
+          - !Sub
+            - resolve:ssm:${Name}
+            - Name: !GetAtt StableAmi.ParameterName
+          - !Sub resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt FlowInstanceProfile.Arn
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            SubnetId: !Ref PublicSubnetId
+            Groups:
+              - !Ref NATSecurityGroup
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          HttpEndpoint: enabled
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-nat'
+              - Key: metaphor:stack-name
+                Value: !Ref AWS::StackName
+          - ResourceType: network-interface
+            Tags:
+              - Key: metaphor:stack-name
+                Value: !Ref AWS::StackName
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              WARP_TOKEN_SSM_PREFIX=${WarpTokenSsmPrefix}
+              FLOW_WARP_CLIENT_CIDRS=${WarpClientCidrsResolved}
+              ENABLE_CLOUDWATCH=${EnableCloudWatch}
+              CLOUDFLARE_ENABLED=${CfEnabled}
+              FLOW_LOG_GROUP=/flow/${AWS::StackName}/nat/flowd
+              ENABLE_SSM_AGENT=${EnableSsmAgent}
+              FLOW_SIEM_HEC_TOKEN_SOURCE=${SiemHecTokenSource}
+              FLOW_SIEM_HEC_URL=${SiemHecUrl}
+              FLOW_SIEM_SYSLOG_TARGET=${SiemSyslogTarget}
+              FLOW_SIEM_SOURCES=${SiemSources}
+              FLOW_RECEIPTS_SHIP=${ShipConnectionReceipts}
+              FLOW_MAX_PER_SOURCE=${MaxConnectionsPerSource}
+              FLOW_MAX_CONNECTIONS=${MaxConnections}
+              FLOW_HUNTRESS_ACCOUNT_KEY_SSM=${HuntressAccountKeyParameter}
+              FLOW_HUNTRESS_ORG_KEY=${HuntressOrganizationKey}
+              FLOW_HUNTRESS_TAGS=${HuntressAgentTags}
+              FLOW_WARP_INGRESS_SNAT=${WarpIngressSnatResolved}
+              GENEVE_ENABLED=false
+              FLOW_INTERNET_ENI_DEVICE_INDEX=1
+              FLOW_CUTOVER_SIGNAL=true
+              FLOW_DEPLOYMENT_ID=${AWS::StackId}
+              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
+            - CfEnabled: !If [HasWarpToken, 'true', 'false']
+              WarpTokenSsmPrefix: !If [HasWarpToken, !Ref WarpTokenParameterPrefix, '']
+              WarpClientCidrsResolved: !If [HasWarpToken, !Ref WarpClientCidrs, '']
+              SiemHecTokenSource: !If [HasSiemHecToken, !Sub 'ssm://${SiemHecTokenParameter}', '']
+              WarpIngressSnatResolved: !If [HasWarpToken, !Ref EnableWarpIngressSnat, 'false']
+
+  CutoverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-nat-cutover:*'
+        - PolicyName: MoveEgressInterface
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeNetworkInterfaces
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:ModifyNetworkInterfaceAttribute
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/metaphor:stack-name: !Ref AWS::StackName
+              - Effect: Allow
+                Action:
+                  - ec2:AttachNetworkInterface
+                  - ec2:DetachNetworkInterface
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/${EgressEni}'
+              - Effect: Allow
+                Action:
+                  - ec2:AttachNetworkInterface
+                  - ec2:DetachNetworkInterface
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/metaphor:stack-name: !Ref AWS::StackName
+              - Effect: Allow
+                Action:
+                  - autoscaling:CompleteLifecycleAction
+                  - autoscaling:RecordLifecycleActionHeartbeat
+                  - autoscaling:CancelInstanceRefresh
+                Resource: !Sub 'arn:aws:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AWS::StackName}-nat'
+              - Effect: Allow
+                Action:
+                  - autoscaling:DescribeInstanceRefreshes
+                  - autoscaling:DescribeScalingActivities
+                Resource: '*'
+        - !If
+          - AutoRefreshEnabled
+          - PolicyName: NotifyRefreshCancelled
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: sns:Publish
+                  Resource: !Ref AmiUpdateTopic
+          - !Ref AWS::NoValue
+
+  CutoverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-nat-cutover'
+      RetentionInDays: 14
+
+  CutoverFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: CutoverLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-nat-cutover'
+      Description: Moves the NAT egress interface onto a new gateway inside its launch lifecycle
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 900
+      Role: !GetAtt CutoverRole.Arn
+      Environment:
+        Variables:
+          NAT_ASG_NAMES: !Sub '${AWS::StackName}-nat'
+          EGRESS_ENI_IDS: !Ref EgressEni
+          EGRESS_DEVICE_INDEX: '1'
+          NOTIFY_TOPIC_ARN: !If [AutoRefreshEnabled, !Ref AmiUpdateTopic, '']
+      Code:
+        ZipFile: |
+          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/nat_cutover.py
+          """NAT-only cutover Lambda.
+
+          The NAT-only gateway is an Auto Scaling group of one. Its private route tables
+          and its Elastic IP point at ONE persistent, stack-owned ENI, set once at create
+          and never changed. Replacing the instance means moving that ENI, and this
+          function does it inside the NEW instance's launch lifecycle, so a failed move
+          ends as ABANDON while the old instance is still serving:
+
+            1. SourceDestCheck=false on the new instance's primary ENI. The launch
+               template cannot set it, and forwarded return traffic can leave by it.
+            2. Wait for the instance to tag itself metaphor:gateway-state=ready (its
+               /health is 200), sending lifecycle heartbeats meanwhile.
+            3. Detach the persistent ENI from whichever instance holds it; wait until it
+               is available.
+            4. Attach it to the new instance at device 1; wait until it is attached.
+            5. Wait for the instance to tag itself metaphor:gateway-state=egress (the gateway
+               reports the device-1 interface as its egress).
+            6. CONTINUE. The refresh then terminates the old instance.
+
+          Any failure after step 3 re-attaches the ENI to the instance it came from, if
+          that instance is still running, and completes with ABANDON; the ASG terminates
+          the new instance and the refresh fails with the old one untouched.
+
+          The function runs OUTSIDE the VPC on purpose: from a private subnet its only
+          path to the EC2 and Auto Scaling APIs would be this gateway, through the very
+          ENI it is moving.
+
+          Time is budgeted from the Lambda deadline, not from fixed per-step caps. The
+          forward steps (ready, detach, attach, egress) share what is left after keeping
+          back RESTORE_RESERVE_SECONDS, enough to put the ENI back and then complete the
+          hook, so the function is never killed with the ENI detached from the serving
+          gateway. Once the ENI has moved there is exactly one way out: either the new
+          instance holds it and reported egress, or restore() runs inside the reserve.
+
+          Idempotent on redelivery: it reads where the ENI is before acting, so a retried
+          event that finds the ENI already on the new instance goes straight to step 5.
+
+          One function serves every NAT-only group of a stack. NAT_ASG_NAMES and
+          EGRESS_ENI_IDS are comma-separated lists paired by position: each group and the
+          egress ENI it owns. The event's AutoScalingGroupName picks the pair. A launch in
+          a group with no entry is ABANDONed (reason=unknown_group): the instance it would
+          replace keeps serving.
+
+          A refresh whose replacements cannot complete a cutover (a bad AMI) would
+          otherwise launch and abandon instances forever: after an ABANDON
+          during an instance refresh that has already abandoned MAX_REFRESH_ABANDONS - 1
+          launches, the refresh is cancelled. The count comes from the ASG's own scaling
+          activities since the refresh started, so there is no state to keep. The
+          cancellation is published to NOTIFY_TOPIC_ARN (the stack's AMI-update topic)
+          when the stack has one.
+          """
+
+          import logging
+          import os
+          import time
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          STATE_TAG = "metaphor:gateway-state"
+
+          # EC2 takes ~35s of a ~45s cutover to detach and hot-plug an interface; these are
+          # the longest a single detach or attach is allowed to take.
+          DETACH_TIMEOUT_SECONDS = 120
+          ATTACH_TIMEOUT_SECONDS = 120
+          # Kept back at the very end for hook.complete() and the refresh check.
+          COMPLETE_MARGIN_SECONDS = 30
+          # Kept back after the forward steps: a restore is a detach plus an attach, then
+          # the hook is completed. Lambda's Timeout and the launch hook's HeartbeatTimeout
+          # in the templates are tied to this by a shape test.
+          RESTORE_RESERVE_SECONDS = DETACH_TIMEOUT_SECONDS + ATTACH_TIMEOUT_SECONDS + COMPLETE_MARGIN_SECONDS
+          # Used when the handler has no Lambda context to read a deadline from.
+          DEFAULT_TOTAL_SECONDS = 900
+
+
+          def egress_enis(asg_names, eni_ids):
+              names = [n.strip() for n in asg_names.split(",") if n.strip()]
+              enis = [e.strip() for e in eni_ids.split(",") if e.strip()]
+              if len(names) != len(enis):
+                  raise ValueError(f"NAT_ASG_NAMES has {len(names)} entries but EGRESS_ENI_IDS has {len(enis)}")
+              return dict(zip(names, enis))
+
+
+          class Config:
+              def __init__(self, env=None, asg=None):
+                  env = env if env is not None else os.environ
+                  self.egress_enis = egress_enis(env["NAT_ASG_NAMES"], env["EGRESS_ENI_IDS"])
+                  # The ENI this invocation moves: the one owned by the launching group.
+                  self.eni_id = self.egress_enis.get(asg)
+                  self.device_index = int(env.get("EGRESS_DEVICE_INDEX", "1"))
+                  self.ready_timeout = int(env.get("READY_TIMEOUT_SECONDS", "480"))
+                  self.egress_timeout = int(env.get("EGRESS_TIMEOUT_SECONDS", "180"))
+                  self.poll_seconds = float(env.get("POLL_SECONDS", "10"))
+                  self.heartbeat_seconds = int(env.get("HEARTBEAT_SECONDS", "60"))
+                  self.max_refresh_abandons = int(env.get("MAX_REFRESH_ABANDONS", "2"))
+                  self.notify_topic_arn = env.get("NOTIFY_TOPIC_ARN", "")
+
+
+          class Clients:
+              def __init__(self):
+                  self.ec2 = boto3.client("ec2")
+                  self.asg = boto3.client("autoscaling")
+                  self.sns = boto3.client("sns")
+
+
+          class CutoverFailed(Exception):
+              """The cutover cannot complete; the reason code is the message."""
+
+
+          class Budget:
+              """One overall deadline, split into a forward window and a restore window.
+
+              forward(cap) is how long a forward step may wait: its own cap, or what is
+              left before the restore reserve begins. restore(cap) is how long a restore
+              wait may take: its cap, or what is left before the hook-completion margin."""
+
+              def __init__(self, total_seconds, clock=time.monotonic):
+                  self.clock = clock
+                  end = clock() + total_seconds
+                  self.forward_end = end - RESTORE_RESERVE_SECONDS
+                  self.restore_end = end - COMPLETE_MARGIN_SECONDS
+
+              def forward(self, cap):
+                  return max(0.0, min(cap, self.forward_end - self.clock()))
+
+              def restore(self, cap):
+                  return max(0.0, min(cap, self.restore_end - self.clock()))
+
+
+          def instance(clients, iid):
+              r = clients.ec2.describe_instances(InstanceIds=[iid])["Reservations"]
+              return r[0]["Instances"][0] if r and r[0]["Instances"] else None
+
+
+          def gateway_state(inst):
+              for t in inst.get("Tags", []):
+                  if t["Key"] == STATE_TAG:
+                      return t["Value"]
+              return None
+
+
+          def primary_eni(inst):
+              for n in inst.get("NetworkInterfaces", []):
+                  if n.get("Attachment", {}).get("DeviceIndex") == 0:
+                      return n["NetworkInterfaceId"]
+              return None
+
+
+          def eni(clients, eni_id):
+              return clients.ec2.describe_network_interfaces(NetworkInterfaceIds=[eni_id])["NetworkInterfaces"][0]
+
+
+          class Hook:
+              """Lifecycle action bookkeeping: heartbeats while waiting, one completion."""
+
+              def __init__(self, cfg, clients, detail, clock=time.monotonic):
+                  self.cfg, self.clients, self.clock = cfg, clients, clock
+                  self.name = detail["LifecycleHookName"]
+                  self.asg = detail["AutoScalingGroupName"]
+                  self.token = detail["LifecycleActionToken"]
+                  self.iid = detail["EC2InstanceId"]
+                  self.last_beat = clock()
+
+              def beat(self):
+                  if self.clock() - self.last_beat < self.cfg.heartbeat_seconds:
+                      return
+                  try:
+                      self.clients.asg.record_lifecycle_action_heartbeat(
+                          LifecycleHookName=self.name, AutoScalingGroupName=self.asg,
+                          LifecycleActionToken=self.token, InstanceId=self.iid)
+                  except Exception as e:
+                      logger.warning("lifecycle heartbeat for %s failed: reason=%s: %s", self.iid, type(e).__name__, e)
+                  self.last_beat = self.clock()
+
+              def complete(self, result):
+                  self.clients.asg.complete_lifecycle_action(
+                      LifecycleHookName=self.name, AutoScalingGroupName=self.asg,
+                      LifecycleActionToken=self.token, InstanceId=self.iid,
+                      LifecycleActionResult=result)
+
+
+          def wait_for(cfg, hook, what, timeout, check, sleep=time.sleep, clock=time.monotonic, reason="timeout"):
+              deadline = clock() + timeout
+              while True:
+                  if check():
+                      return
+                  if clock() >= deadline:
+                      raise CutoverFailed(f"{what}_{reason}")
+                  hook.beat()
+                  sleep(cfg.poll_seconds)
+
+
+          def step_wait(cfg, hook, budget, phase, what, cap, check, **kw):
+              """wait_for bounded by the cap and by the budget; running out of budget is
+              reported as `<what>_deadline` so the log says which limit ended the wait."""
+              allowed = budget.forward(cap) if phase == "forward" else budget.restore(cap)
+              reason = "timeout" if allowed >= cap else "deadline"
+              wait_for(cfg, hook, what, allowed, check, reason=reason, **kw)
+
+
+          def wait_state(cfg, clients, hook, budget, iid, want, cap, **kw):
+              def check():
+                  inst = instance(clients, iid)
+                  if inst is None or inst["State"]["Name"] not in ("pending", "running"):
+                      raise CutoverFailed("instance_gone")
+                  return gateway_state(inst) == want
+              step_wait(cfg, hook, budget, "forward", f"state_{want}", cap, check, **kw)
+
+
+          def holder_of(clients, eni_id):
+              """(instance id, attachment id) of whoever holds the ENI, or (None, None)."""
+              att = eni(clients, eni_id).get("Attachment")
+              if not att:
+                  return None, None
+              return att.get("InstanceId"), att.get("AttachmentId")
+
+
+          def request_detach(clients, eni_id, attachment_id):
+              logger.info("detaching %s (attachment %s)", eni_id, attachment_id)
+              clients.ec2.detach_network_interface(AttachmentId=attachment_id)
+
+
+          def wait_available(cfg, clients, hook, budget, phase, eni_id, **kw):
+              step_wait(cfg, hook, budget, phase, "detach", DETACH_TIMEOUT_SECONDS,
+                        lambda: eni(clients, eni_id)["Status"] == "available", **kw)
+
+
+          def attach(cfg, clients, hook, budget, phase, eni_id, iid, **kw):
+              logger.info("attaching %s to %s at device %d", eni_id, iid, cfg.device_index)
+              clients.ec2.attach_network_interface(
+                  NetworkInterfaceId=eni_id, InstanceId=iid, DeviceIndex=cfg.device_index)
+              step_wait(cfg, hook, budget, phase, "attach", ATTACH_TIMEOUT_SECONDS,
+                        lambda: eni(clients, eni_id).get("Attachment", {}).get("Status") == "attached", **kw)
+
+
+          def cutover(cfg, clients, hook, iid, budget=None, **kw):
+              """Steps 1-5. Returns normally on success; raises CutoverFailed otherwise.
+              Restores the ENI to its previous holder on a failure after it moved."""
+              budget = budget or Budget(DEFAULT_TOTAL_SECONDS, clock=kw.get("clock", time.monotonic))
+              inst = instance(clients, iid)
+              if inst is None:
+                  raise CutoverFailed("instance_gone")
+              p = primary_eni(inst)
+              if p:
+                  clients.ec2.modify_network_interface_attribute(NetworkInterfaceId=p, SourceDestCheck={"Value": False})
+              else:
+                  raise CutoverFailed("no_primary_eni")
+
+              current, _ = holder_of(clients, cfg.eni_id)
+              previous = None
+              if current != iid:
+                  wait_state(cfg, clients, hook, budget, iid, "ready", cfg.ready_timeout, **kw)
+                  # The previous holder is recorded BEFORE anything waits: a detach that
+                  # EC2 accepted but that is slow or never reported done still leaves
+                  # restore() the instance to put the ENI back on.
+                  previous, attachment_id = holder_of(clients, cfg.eni_id)
+                  try:
+                      if attachment_id:
+                          request_detach(clients, cfg.eni_id, attachment_id)
+                          wait_available(cfg, clients, hook, budget, "forward", cfg.eni_id, **kw)
+                      attach(cfg, clients, hook, budget, "forward", cfg.eni_id, iid, **kw)
+                  except Exception:
+                      restore(cfg, clients, hook, budget, previous, **kw)
+                      raise
+              else:
+                  logger.info("%s already holds %s (redelivered event); confirming egress", iid, cfg.eni_id)
+
+              try:
+                  wait_state(cfg, clients, hook, budget, iid, "egress", cfg.egress_timeout, **kw)
+              except Exception:
+                  restore(cfg, clients, hook, budget, previous, **kw)
+                  raise
+
+
+          def restore(cfg, clients, hook, budget, previous, **kw):
+              """Put the ENI back on the instance it came from, if there was one and it
+              is still running. Best effort: a failure here is logged at error, because
+              it leaves the stack's egress unattached until the next launch.
+
+              Starts from where the ENI actually is: still attached to the previous holder
+              (a detach that never happened), mid-detach, free, or on the new instance."""
+              if not previous:
+                  return
+              try:
+                  inst = instance(clients, previous)
+                  if inst is None or inst["State"]["Name"] != "running":
+                      logger.error("cannot restore %s: previous holder %s is not running (reason=restore_target_gone)",
+                                   cfg.eni_id, previous)
+                      return
+                  att = eni(clients, cfg.eni_id).get("Attachment")
+                  if att and att.get("InstanceId") == previous and att.get("Status") == "attached":
+                      logger.info("%s is still on %s; nothing to restore", cfg.eni_id, previous)
+                      return
+                  if att and att.get("Status") != "detaching":
+                      request_detach(clients, cfg.eni_id, att["AttachmentId"])
+                  if att:
+                      wait_available(cfg, clients, hook, budget, "restore", cfg.eni_id, **kw)
+                  attach(cfg, clients, hook, budget, "restore", cfg.eni_id, previous, **kw)
+                  logger.info("restored %s to %s", cfg.eni_id, previous)
+              except Exception as e:
+                  logger.error("restoring %s to %s failed (reason=restore_failed): %s: %s",
+                               cfg.eni_id, previous, type(e).__name__, e)
+
+
+          def abandoned_launches_since(clients, asg, since):
+              """Launch activities the ASG cancelled because a lifecycle action was
+              abandoned, from `since` on."""
+              n = 0
+              for page in clients.asg.get_paginator("describe_scaling_activities").paginate(AutoScalingGroupName=asg):
+                  for a in page["Activities"]:
+                      if a["StartTime"] < since:
+                          return n
+                      if (a.get("StatusCode") == "Cancelled" and a.get("Description", "").startswith("Launching")
+                              and "abandoned" in a.get("StatusMessage", "")):
+                          n += 1
+              return n
+
+
+          def stop_failing_refresh(cfg, clients, asg):
+              """Cancel the in-progress instance refresh once its launches keep failing
+              their cutover. Called after completing a hook with ABANDON; the activity
+              for that abandon may not be recorded yet, so it is counted as one more."""
+              try:
+                  r = clients.asg.describe_instance_refreshes(AutoScalingGroupName=asg, MaxRecords=1)
+                  refreshes = [x for x in r.get("InstanceRefreshes", []) if x["Status"] in ("Pending", "InProgress")]
+                  if not refreshes:
+                      return False
+                  refresh = refreshes[0]
+                  earlier = abandoned_launches_since(clients, asg, refresh["StartTime"])
+                  if earlier + 1 < cfg.max_refresh_abandons:
+                      logger.warning("instance refresh %s: %d abandoned cutover(s) so far, allowing another attempt",
+                                     refresh["InstanceRefreshId"], earlier + 1)
+                      return False
+                  clients.asg.cancel_instance_refresh(AutoScalingGroupName=asg)
+                  logger.error("cancelled instance refresh %s after %d abandoned cutovers (reason=refresh_cancelled); "
+                               "the current gateway keeps the egress interface", refresh["InstanceRefreshId"], earlier + 1)
+                  notify_refresh_cancelled(cfg, clients, asg, refresh["InstanceRefreshId"], earlier + 1)
+                  return True
+              except Exception as e:
+                  logger.error("could not evaluate or cancel the instance refresh for %s (reason=refresh_check_failed): %s: %s",
+                               asg, type(e).__name__, e)
+                  return False
+
+
+          def notify_refresh_cancelled(cfg, clients, asg, refresh_id, abandons):
+              """Tell the operator; best-effort, the cancellation already happened."""
+              if not cfg.notify_topic_arn:
+                  logger.info("no notification topic configured; refresh %s cancellation not published", refresh_id)
+                  return
+              try:
+                  clients.sns.publish(
+                      TopicArn=cfg.notify_topic_arn,
+                      Subject=f"Network by Metaphor: update cancelled on {asg}"[:100],
+                      Message=(f"Instance refresh {refresh_id} on {asg} was cancelled after {abandons} replacement "
+                               f"gateways failed their cutover (reason=refresh_cancelled). The current gateway is "
+                               f"still serving and keeps the egress interface. The new image did not report ready or "
+                               f"did not take over egress; see /aws/lambda/{os.environ.get('AWS_LAMBDA_FUNCTION_NAME', 'the cutover function')} "
+                               f"for the per-attempt reason."),
+                  )
+              except Exception as e:
+                  logger.error("could not publish the refresh cancellation for %s (reason=notify_failed): %s: %s",
+                               asg, type(e).__name__, e)
+
+
+          HOOK_FIELDS = ("LifecycleHookName", "AutoScalingGroupName", "LifecycleActionToken", "EC2InstanceId")
+
+
+          def abandon_unconfigured(d, reason, err):
+              """The function could not even be set up (a bad environment, an event
+              missing fields). ABANDON the launch so the old gateway keeps serving and the
+              ASG does not sit out the hook's timeout, when the event says enough to do so."""
+              logger.error("cannot run the cutover for %s (reason=%s): %s: %s",
+                           d.get("EC2InstanceId"), reason, type(err).__name__, err)
+              missing = [k for k in HOOK_FIELDS if not d.get(k)]
+              if missing:
+                  logger.error("cannot complete the lifecycle action (reason=event_incomplete): missing %s", ", ".join(missing))
+                  return {"status": "error"}
+              try:
+                  boto3.client("autoscaling").complete_lifecycle_action(
+                      LifecycleHookName=d["LifecycleHookName"], AutoScalingGroupName=d["AutoScalingGroupName"],
+                      LifecycleActionToken=d["LifecycleActionToken"], InstanceId=d["EC2InstanceId"],
+                      LifecycleActionResult="ABANDON")
+              except Exception as e:
+                  logger.error("could not complete the lifecycle action for %s (reason=complete_failed): %s: %s",
+                               d["EC2InstanceId"], type(e).__name__, e)
+                  return {"status": "error"}
+              return {"status": "ABANDON"}
+
+
+          def handler(event, context):
+              d = event["detail"]
+              if "LAUNCHING" not in d.get("LifecycleTransition", ""):
+                  logger.info("ignoring %s for %s", d.get("LifecycleTransition"), d.get("EC2InstanceId"))
+                  return {"status": "ignored"}
+              total = context.get_remaining_time_in_millis() / 1000 if context is not None else DEFAULT_TOTAL_SECONDS
+              budget = Budget(total)
+              try:
+                  cfg, clients = Config(asg=d.get("AutoScalingGroupName")), Clients()
+                  hook = Hook(cfg, clients, d)
+              except Exception as e:
+                  return abandon_unconfigured(d, "config_error", e)
+              iid = d["EC2InstanceId"]
+              result = "ABANDON"
+              try:
+                  if cfg.eni_id is None:
+                      raise CutoverFailed("unknown_group")
+                  cutover(cfg, clients, hook, iid, budget=budget)
+                  result = "CONTINUE"
+                  logger.info("cutover to %s complete: %s at device %d", iid, cfg.eni_id, cfg.device_index)
+              except CutoverFailed as e:
+                  logger.error("cutover to %s failed, completing with ABANDON: reason=%s", iid, e)
+              except Exception as e:
+                  logger.error("cutover to %s failed, completing with ABANDON: reason=%s: %s", iid, type(e).__name__, e)
+              finally:
+                  hook.complete(result)
+              if result == "ABANDON":
+                  stop_failing_refresh(cfg, clients, d["AutoScalingGroupName"])
+              return {"status": result}
+          # END generated
+
+  CutoverInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref CutoverFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  CutoverEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: !Sub 'Launch lifecycle actions of ${AWS::StackName}-nat'
+      EventPattern:
+        source:
+          - aws.autoscaling
+        detail-type:
+          - EC2 Instance-launch Lifecycle Action
+        detail:
+          AutoScalingGroupName:
+            - !Sub '${AWS::StackName}-nat'
+      State: ENABLED
+      Targets:
+        - Id: NatCutover
+          Arn: !GetAtt CutoverFunction.Arn
+
+  CutoverPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt CutoverFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CutoverEventRule.Arn
+
+  NatAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - CutoverPermission
+      - CutoverInvokeConfig
+      - FlowCutoverSignalPolicy
+      - NatVpcIngressRule
+      - GossipHmacSecret
+      - EgressEni
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: false
+    Properties:
+      AutoScalingGroupName: !Sub '${AWS::StackName}-nat'
+      MinSize: '1'
+      MaxSize: '2'
+      DesiredCapacity: '1'
+      VPCZoneIdentifier:
+        - !Ref PublicSubnetId
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NatLaunchTemplate
+        Version: !GetAtt NatLaunchTemplate.LatestVersionNumber
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 900
+      LifecycleHookSpecificationList:
+        - LifecycleHookName: !Sub '${AWS::StackName}-launch-hook'
+          LifecycleTransition: autoscaling:EC2_INSTANCE_LAUNCHING
+          HeartbeatTimeout: 900
+          DefaultResult: ABANDON
+        - LifecycleHookName: !Sub '${AWS::StackName}-terminate-hook'
+          LifecycleTransition: autoscaling:EC2_INSTANCE_TERMINATING
+          HeartbeatTimeout: 120
+          DefaultResult: CONTINUE
+      Tags:
+        - Key: metaphor:stack-name
+          Value: !Ref AWS::StackName
+          PropagateAtLaunch: false
+
+  AmiUpdateTopic:
+    Type: AWS::SNS::Topic
+    Condition: AutoRefreshEnabled
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-ami-updates'
+      Tags:
+        - Key: metaphor:stack-name
+          Value: !Ref AWS::StackName
+
+  AmiUpdateTopicSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasUpdateEmail
+    Properties:
+      TopicArn: !Ref AmiUpdateTopic
+      Protocol: email
+      Endpoint: !Ref UpdateNotificationEmail
+
+  AmiUpdaterRole:
+    Type: AWS::IAM::Role
+    Condition: HasAmiUpdater
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-ami-updater:*'
+        - PolicyName: ReadMarketplaceAmiParameter
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParametersByPath
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}::parameter/aws/service/marketplace/prod-34beghzp66pd4*'
+        - PolicyName: WriteStableAmiParameter
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/stable-ami'
+        - PolicyName: DescribeFleet
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeInstanceRefreshes
+                  - ec2:DescribeInstances
+                  - ec2:DescribeImages
+                Resource: '*'
+        - PolicyName: RefreshAutoScalingGroup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: autoscaling:StartInstanceRefresh
+                Resource: !Sub 'arn:aws:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AWS::StackName}-nat'
+        - !If
+          - AutoRefreshEnabled
+          - PolicyName: PublishNotifications
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: sns:Publish
+                  Resource: !Ref AmiUpdateTopic
+          - !Ref AWS::NoValue
+
+  AmiUpdaterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasAmiUpdater
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-ami-updater'
+      RetentionInDays: 14
+
+  AmiUpdaterFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasAmiUpdater
+    DependsOn: AmiUpdaterLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-ami-updater'
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 120
+      Role: !GetAtt AmiUpdaterRole.Arn
+      Environment:
+        Variables:
+          ASG_NAMES: !Sub '${AWS::StackName}-nat'
+          SSM_PARAM: !If [UsesStable, !Ref AWS::NoValue, '/aws/service/marketplace/prod-34beghzp66pd4/latest']
+          STABLE_PARAM: !If [UsesStable, !Sub '/flow/${AWS::StackName}/stable-ami', !Ref AWS::NoValue]
+          PRODUCT_PATH: !If [UsesStable, '/aws/service/marketplace/prod-34beghzp66pd4', !Ref AWS::NoValue]
+          REFRESH_PREFERENCES: '{"MinHealthyPercentage": 100, "MaxHealthyPercentage": 200, "InstanceWarmup": 60}'
+          TOPIC_ARN: !If [AutoRefreshEnabled, !Ref AmiUpdateTopic, '']
+      Code:
+        ZipFile: |
+          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/ami_updater.py
+          """Rolls Network by Metaphor Auto Scaling groups onto a newer 'latest' or 'stable' AMI.
+
+          Runs on a schedule. For each group in ASG_NAMES it compares the AMIs the
+          group's instances run with the latest published Marketplace AMI (SSM_PARAM) and,
+          only when they differ and no refresh is already running, starts an instance
+          refresh with REFRESH_PREFERENCES (JSON). New instances always resolve 'latest'
+          at launch; this only handles instances that are already running.
+
+          ASG_NAMES is a list so one function serves a gwlb fleet (one group) and
+          NAT-only gateways (one group of one per egress interface). In NAT-only the
+          preferences are MinHealthyPercentage 100 with MaxHealthyPercentage 200: the
+          replacement launches first and the cutover function moves the egress interface
+          onto it, so connections open through the old gateway reset at the switch.
+
+          A gwlb fleet with an Elastic IP pool (EIPS_PER_AZ >= 2) can only launch first
+          while every AZ has a free pool slot: the EIP manager makes a new gateway wait
+          for a slot rather than egress from a transient. When some AZ already runs as
+          many gateways as it has slots, the refresh is turned terminate-first, one
+          gateway at a time, so the outgoing gateway's slot frees for its replacement.
+
+          'stable' is the newest release that was 'latest' for STABLE_MIN_AGE_DAYS (2 by
+          default) without a newer one replacing it, so production only runs a release
+          that test and dev ran as their newest for that long. A release superseded
+          sooner never becomes stable.
+          Marketplace publishes only a parameter per version and 'latest', so with
+          STABLE_PARAM set this lists the versions under PRODUCT_PATH, dates each by the
+          parameter's LastModifiedDate (when Marketplace published it), and writes the
+          chosen AMI to STABLE_PARAM, a parameter the stack owns and its launch template
+          resolves at each launch. Then
+          it refreshes groups behind that AMI, as for 'latest'. The same function serves
+          a Custom::StableAmi resource, which writes STABLE_PARAM on Create and Update so
+          the first gateway has an AMI to resolve, and removes it on Delete.
+          """
+
+          import json
+          import logging
+          import os
+          import re
+          import time
+          import urllib.request
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+
+          import boto3
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+
+          class Config:
+              def __init__(self, env=None):
+                  env = env if env is not None else os.environ
+                  self.asg_names = [n.strip() for n in env["ASG_NAMES"].split(",") if n.strip()]
+                  self.ssm_param = env.get("SSM_PARAM", "")
+                  self.stable_param = env.get("STABLE_PARAM", "")
+                  self.product_path = env.get("PRODUCT_PATH", "").rstrip("/")
+                  self.stable_min_age = timedelta(days=float(env.get("STABLE_MIN_AGE_DAYS", "2") or "2"))
+                  if self.stable_param and not self.product_path:
+                      raise ValueError("STABLE_PARAM needs PRODUCT_PATH")
+                  if not (self.ssm_param or self.stable_param):
+                      raise ValueError("set SSM_PARAM or STABLE_PARAM")
+                  self.topic_arn = env.get("TOPIC_ARN", "")
+                  self.preferences = json.loads(env["REFRESH_PREFERENCES"])
+                  self.eips_per_az = int(env.get("EIPS_PER_AZ", "0") or "0")
+
+
+          class Clients:
+              def __init__(self):
+                  self.ssm = boto3.client("ssm")
+                  self.asg = boto3.client("autoscaling")
+                  self.ec2 = boto3.client("ec2")
+                  self.sns = boto3.client("sns")
+
+
+          VERSION = re.compile(r"^\d+(\.\d+)*$")
+
+
+          def version_key(name):
+              """(1, 0, 10) for '.../1.0.10'; None for 'latest' or any other non-version name."""
+              leaf = name.rsplit("/", 1)[-1]
+              return tuple(int(p) for p in leaf.split(".")) if VERSION.match(leaf) else None
+
+
+          def stable_release(clients, path, min_age, now=None):
+              """(version, AMI) of the newest version that was the latest for min_age.
+
+              A version's time as latest runs from its publication to the next newer
+              version's, or to now for the newest. Versions sort numerically, so 1.0.10 is
+              newer than 1.0.9. When no version qualifies (a product's first week), the
+              oldest published version is stable.
+              """
+              now = now or datetime.now(timezone.utc)
+              found = []
+              for page in clients.ssm.get_paginator("get_parameters_by_path").paginate(Path=path):
+                  for p in page["Parameters"]:
+                      key = version_key(p["Name"])
+                      if key is not None:
+                          found.append((key, p["Name"].rsplit("/", 1)[-1], p["Value"], p["LastModifiedDate"]))
+              if not found:
+                  raise RuntimeError(f"no published versions under {path}")
+              found.sort()
+              chosen = None
+              for i, (_, version, ami, published) in enumerate(found):
+                  until = found[i + 1][3] if i + 1 < len(found) else now
+                  if until - published >= min_age:
+                      chosen = (version, ami, until - published)
+              if chosen is None:
+                  _, version, ami, _ = found[0]
+                  logger.warning("no version under %s was latest for %s; stable falls back to the oldest, %s "
+                                 "(reason=nothing_soaked)", path, min_age, version)
+                  return version, ami
+              version, ami, held = chosen
+              logger.info("stable is %s (%s, latest for %s); newest of %d published is %s",
+                          version, ami, held, len(found), found[-1][1])
+              return version, ami
+
+
+          def publish_stable(cfg, clients):
+              """Write the stable AMI to STABLE_PARAM when it moved, and return it."""
+              version, ami = stable_release(clients, cfg.product_path, cfg.stable_min_age)
+              try:
+                  current = clients.ssm.get_parameter(Name=cfg.stable_param)["Parameter"]["Value"]
+              except clients.ssm.exceptions.ParameterNotFound:
+                  current = None
+              if current != ami:
+                  # aws:ec2:image is the data type EC2 expects behind a resolve:ssm ImageId.
+                  written = clients.ssm.put_parameter(Name=cfg.stable_param, Value=ami, Type="String",
+                                                      DataType="aws:ec2:image", Overwrite=True)["Version"]
+                  wait_until_valid(clients, cfg.stable_param, written)
+                  logger.info("%s moved from %s to %s (stable %s)", cfg.stable_param, current or "nothing", ami, version)
+              return ami
+
+
+          def wait_until_valid(clients, name, version, timeout=60, interval=2):
+              """Parameter Store checks an aws:ec2:image value after accepting it, with the
+              writer's ec2:DescribeImages, and drops the version if that fails. Until it
+              passes, EC2 calls the parameter invalid, so a launch template created right
+              after the write fails. Wait for the version to become readable."""
+              deadline = time.monotonic() + timeout
+              while True:
+                  try:
+                      if clients.ssm.get_parameter(Name=name)["Parameter"]["Version"] >= version:
+                          return
+                  except clients.ssm.exceptions.ParameterNotFound:
+                      pass
+                  if time.monotonic() >= deadline:
+                      raise RuntimeError(f"{name} version {version} never validated; the role needs ec2:DescribeImages "
+                                         "and the AMI must be visible to this account")
+                  time.sleep(interval)
+
+
+          # The CloudFormation response goes to a presigned URL. A slow or failing PUT must
+          # neither hang the function nor be retried forever, or the stack waits out the
+          # custom resource's own timeout (an hour).
+          SEND_ATTEMPTS = 3
+          SEND_TIMEOUT_SECONDS = 5
+          SEND_BACKOFF_SECONDS = 1
+
+
+          def cfn_send(event, context, status, data, reason="", sleep=time.sleep):
+              """PUT the response. Returns whether CloudFormation accepted it; never
+              raises, so a failure in an except path cannot become a second failure."""
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or "See " + getattr(context, "log_stream_name", "the function log"),
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or event["ResourceProperties"].get("ParameterName", "stable-ami"),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data,
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, headers={"content-type": ""}, method="PUT")
+              for attempt in range(1, SEND_ATTEMPTS + 1):
+                  try:
+                      with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_SECONDS):
+                          return True
+                  except Exception as e:
+                      logger.error("response to CloudFormation failed (reason=cfn_send_failed attempt=%d/%d): %s: %s",
+                                   attempt, SEND_ATTEMPTS, type(e).__name__, e)
+                      if attempt < SEND_ATTEMPTS:
+                          sleep(SEND_BACKOFF_SECONDS * attempt)
+              return False
+
+
+          def stable_resource(event, context, cfg, clients):
+              """Custom::StableAmi: STABLE_PARAM exists while the resource does."""
+              kind = event["RequestType"]
+              try:
+                  if not cfg.stable_param:
+                      raise ValueError("this function has no STABLE_PARAM")
+                  if kind == "Delete":
+                      try:
+                          clients.ssm.delete_parameter(Name=cfg.stable_param)
+                      except clients.ssm.exceptions.ParameterNotFound:
+                          pass
+                      cfn_send(event, context, "SUCCESS", {})
+                      return
+                  ami = publish_stable(cfg, clients)
+                  cfn_send(event, context, "SUCCESS", {"AmiId": ami, "ParameterName": cfg.stable_param})
+              except Exception as e:
+                  logger.error("stable AMI %s failed (reason=stable_resource_failed): %s: %s", kind, type(e).__name__, e)
+                  cfn_send(event, context, "FAILED", {}, reason=f"{type(e).__name__}: {e}"[:400])
+
+
+          def running_amis(clients, group):
+              ids = [i["InstanceId"] for i in group.get("Instances", [])]
+              if not ids:
+                  return set()
+              amis = set()
+              for page in clients.ec2.get_paginator("describe_instances").paginate(InstanceIds=ids):
+                  for res in page["Reservations"]:
+                      for inst in res["Instances"]:
+                          amis.add(inst["ImageId"])
+              return amis
+
+
+          def refresh_in_progress(clients, name):
+              r = clients.asg.describe_instance_refreshes(AutoScalingGroupName=name, MaxRecords=1)
+              refreshes = r.get("InstanceRefreshes", [])
+              return bool(refreshes) and refreshes[0]["Status"] in ("Pending", "InProgress", "Cancelling")
+
+
+          def refresh_preferences(cfg, group):
+              """REFRESH_PREFERENCES, made terminate-first when an EIP pool is full."""
+              prefs = dict(cfg.preferences)
+              if cfg.eips_per_az < 2:
+                  return prefs
+              per_az = Counter(i["AvailabilityZone"] for i in group.get("Instances", []))
+              fullest = max(per_az.values(), default=0)
+              if fullest < cfg.eips_per_az:
+                  return prefs
+              desired = max(int(group.get("DesiredCapacity", 1)), 1)
+              # Keep desired-1 healthy so exactly one gateway is out at a time. Rounded up
+              # (100 - floor(100/N)): whichever way Auto Scaling rounds the percentage to
+              # instances, it never takes out two, and it always replaces at least one.
+              # Max 100 is what makes it terminate before it launches.
+              prefs["MinHealthyPercentage"] = min(100 - 100 // desired, 99)
+              prefs["MaxHealthyPercentage"] = 100
+              logger.info("%s has %d gateway(s) in an AZ with %d pool EIP(s); refreshing terminate-first "
+                          "one at a time (reason=pool_full)", group.get("AutoScalingGroupName", "group"),
+                          fullest, cfg.eips_per_az)
+              return prefs
+
+
+          def notify(cfg, clients, name, target, refresh_id):
+              if not cfg.topic_arn:
+                  return
+              try:
+                  clients.sns.publish(
+                      TopicArn=cfg.topic_arn,
+                      Subject=f"Network by Metaphor: rolling {name} to a new AMI"[:100],
+                      Message=(
+                          f"A newer Network by Metaphor AMI was detected.\n\n"
+                          f"  Group:       {name}\n"
+                          f"  New AMI:     {target}\n"
+                          f"  Refresh ID:  {refresh_id}\n\n"
+                          f"An Auto Scaling instance refresh has been started to roll the group.\n"
+                      ),
+                  )
+              except Exception as e:
+                  logger.warning("sns publish for %s failed (reason=notify_failed): %s: %s", name, type(e).__name__, e)
+
+
+          def update_group(cfg, clients, name, target):
+              groups = clients.asg.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"]
+              if not groups:
+                  logger.warning("auto scaling group %s not found (reason=no_asg)", name)
+                  return {"status": "no_asg"}
+              current = running_amis(clients, groups[0])
+              logger.info("%s runs %s; target is %s", name, sorted(current) or "nothing", target)
+              if current and current == {target}:
+                  return {"status": "up_to_date", "ami_id": target}
+              if refresh_in_progress(clients, name):
+                  logger.info("%s already has an instance refresh in progress; skipping (reason=refresh_in_progress)", name)
+                  return {"status": "refresh_in_progress"}
+              refresh_id = clients.asg.start_instance_refresh(
+                  AutoScalingGroupName=name, Preferences=refresh_preferences(cfg, groups[0]))["InstanceRefreshId"]
+              logger.info("started instance refresh %s to roll %s to %s", refresh_id, name, target)
+              notify(cfg, clients, name, target, refresh_id)
+              return {"status": "refresh_started", "ami_id": target, "refresh_id": refresh_id}
+
+
+          def handler(event, context, cfg=None, clients=None):
+              cfg = cfg or Config()
+              clients = clients or Clients()
+              if isinstance(event, dict) and "RequestType" in event:
+                  return stable_resource(event, context, cfg, clients)
+              if cfg.stable_param:
+                  target = publish_stable(cfg, clients)
+              else:
+                  target = clients.ssm.get_parameter(Name=cfg.ssm_param)["Parameter"]["Value"]
+              results = {}
+              failed = []
+              # One group failing must not stop the others from rolling.
+              for name in cfg.asg_names:
+                  try:
+                      results[name] = update_group(cfg, clients, name, target)
+                  except Exception as e:
+                      logger.error("updating %s failed (reason=update_failed): %s: %s", name, type(e).__name__, e)
+                      results[name] = {"status": "error"}
+                      failed.append(name)
+              if failed:
+                  raise RuntimeError(f"AMI update failed for {', '.join(failed)}")
+              return results
+          # END generated
+
+  StableAmi:
+    Type: Custom::StableAmi
+    Condition: UsesStable
+    Properties:
+      ServiceToken: !GetAtt AmiUpdaterFunction.Arn
+
+  AmiUpdaterScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: AutoRefreshEnabled
+    Properties:
+      Name: !Sub '${AWS::StackName}-ami-updater'
+      Description: !Sub 'Replaces the ${AWS::StackName} gateway when a newer latest AMI is published'
+      ScheduleExpression: !Ref UpdateCheckSchedule
+      State: ENABLED
+      Targets:
+        - Id: AmiUpdaterLambda
+          Arn: !GetAtt AmiUpdaterFunction.Arn
+
+  AmiUpdaterSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: AutoRefreshEnabled
+    Properties:
+      FunctionName: !GetAtt AmiUpdaterFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AmiUpdaterScheduleRule.Arn
+
+Outputs:
+  AutoScalingGroupName:
+    Description: Auto Scaling group running the gateway (one instance)
+    Value: !Ref NatAutoScalingGroup
+
+  EgressNetworkInterfaceId:
+    Description: Persistent egress interface the private routes and the EIP point at
+    Value: !Ref EgressEni
+
+  EgressPrivateIp:
+    Description: Private IP of the persistent egress interface
+    Value: !GetAtt EgressEni.PrimaryPrivateIpAddress
+
+  NATInstancePublicIp:
+    Description: Elastic IP the gateway egresses from
+    Value: !If
+      - CreateEip
+      - !Ref NewEIP
+      - !Ref EipAllocationId
+
+  FlowdLogGroupName:
+    Condition: CloudWatchEnabled
+    Description: CloudWatch log group for flowd daemon logs
+    Value: !Sub '/flow/${AWS::StackName}/nat/flowd'
+
+  CurrentInstanceCommand:
+    Description: AWS CLI command that prints the gateway instance currently in service
+    Value: !Sub 'aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names ${NatAutoScalingGroup} --region ${AWS::Region} --query "AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId" --output text'
+
+  AmiUpdaterCheckCommand:
+    Condition: HasAmiUpdater
+    Description: >-
+      AWS CLI command to immediately check for a newer AMI and replace the gateway if found
+    Value: !Sub 'aws lambda invoke --function-name ${AmiUpdaterFunction} --region ${AWS::Region} /dev/stdout'
+
+  GatewayVersionResolved:
+    Description: SSM parameter the gateway resolves for its AMI at each launch
+    Value: !If
+      - UsesStable
+      - !Sub 'resolve:ssm:/flow/${AWS::StackName}/stable-ami'
+      - !Sub 'resolve:ssm:/aws/service/marketplace/prod-34beghzp66pd4/${GatewayVersion}'

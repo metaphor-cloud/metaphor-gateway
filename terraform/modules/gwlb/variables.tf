@@ -1,115 +1,201 @@
 variable "name" {
-  description = "Name prefix for all resources created by this module. Keep it short: it is embedded in load balancer and target group names."
+  description = "CloudFormation stack name. Also prefixes the gateway's resources."
   type        = string
 
   validation {
-    condition     = length(var.name) <= 24 && can(regex("^[a-zA-Z][a-zA-Z0-9-]*$", var.name))
-    error_message = "name must start with a letter, contain only alphanumerics and hyphens, and be at most 24 characters."
+    condition     = can(regex("^[a-zA-Z][a-zA-Z0-9-]{0,27}$", var.name))
+    error_message = "name must start with a letter and hold at most 28 letters, digits and hyphens."
   }
 }
 
 variable "vpc_id" {
-  description = "VPC where Metaphor Gateway is deployed."
+  description = "VPC to deploy the gateways into."
   type        = string
-}
-
-variable "vpc_cidr" {
-  description = "CIDR block of the VPC. Used for security group rules."
-  type        = string
-
-  validation {
-    condition     = can(cidrnetmask(var.vpc_cidr))
-    error_message = "vpc_cidr must be a valid IPv4 CIDR block, e.g. 10.0.0.0/16."
-  }
-}
-
-variable "endpoint_subnet_ids" {
-  description = "Subnets for the GWLB endpoints, one per AZ (typically private subnets). The GWLB and the NAT instances also live here (two-tier architecture)."
-  type        = list(string)
-}
-
-variable "private_route_table_ids" {
-  description = "Route table IDs of private subnets, paired by index with endpoint_subnet_ids. Each gets a 0.0.0.0/0 route to its AZ's GWLB endpoint."
-  type        = list(string)
 }
 
 variable "public_subnet_ids" {
-  description = "Public subnets with internet gateway routes, one per AZ, paired by index with endpoint_subnet_ids. The ENI manager attaches each instance's public ENI here."
+  description = "One public subnet (default route to an internet gateway) per Availability Zone. Gateways egress from here."
   type        = list(string)
 }
 
-variable "eip_allocation_ids" {
-  description = "Pre-allocated Elastic IP allocation IDs. Length must be eips_per_az * number of public subnets. Order matters: the first eips_per_az allocations are the pool for the first public subnet, the next eips_per_az for the second, etc."
+variable "endpoint_subnet_ids" {
+  description = "One to six subnets, one per Availability Zone, that each get a Gateway Load Balancer endpoint. Paired by position with private_route_table_ids."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.endpoint_subnet_ids) >= 1 && length(var.endpoint_subnet_ids) <= 6
+    error_message = "Give between one and six endpoint subnets."
+  }
+}
+
+variable "private_route_table_ids" {
+  description = "One route table per endpoint subnet, in the same order. The stack adds a 0.0.0.0/0 route to that zone's endpoint in each, so they must not already have one."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.private_route_table_ids) >= 1 && length(var.private_route_table_ids) <= 6
+    error_message = "Give between one and six route tables."
+  }
+}
+
+variable "appliance_subnet_ids" {
+  description = "Dedicated subnets, one per Availability Zone, for the load balancer and the gateways. Empty puts them in the endpoint subnets."
   type        = list(string)
   default     = []
 }
 
 variable "eips_per_az" {
-  description = "Pre-allocated EIPs per AZ. 0 = ephemeral (fresh EIP per instance, nothing to allowlist). 1 = one stable IP per AZ with a brief flap during instance refresh. 2+ = blue/green pool; the egress IP set is exactly the configured pool (use at least 2 for desired_capacity 1 per AZ)."
+  description = "Elastic IPs per Availability Zone. 1 is one stable address per zone; 2 or more is a fixed pool that never uses a transient address during updates; 0 uses auto-assigned public addresses that change on every replacement."
   type        = number
-  default     = 0
-
-  validation {
-    condition     = var.eips_per_az >= 0 && floor(var.eips_per_az) == var.eips_per_az
-    error_message = "eips_per_az must be a non-negative integer."
-  }
+  default     = 1
 }
 
-variable "gateway_version" {
-  description = "Metaphor Gateway version. Use 'latest' for the newest published AMI or pin a published version (e.g. 1.4.0)."
-  type        = string
-  default     = "latest"
-
-  validation {
-    condition     = can(regex("^(latest|[0-9A-Za-z][0-9A-Za-z._-]*)$", var.gateway_version))
-    error_message = "gateway_version must be 'latest' or a published version label."
-  }
-}
-
-variable "instance_type" {
-  description = "EC2 instance type for NAT instances (ARM64/Graviton). t4g.small handles most workloads."
-  type        = string
-  default     = "t4g.small"
-
-  validation {
-    condition = contains([
-      "t4g.nano", "t4g.micro", "t4g.small", "t4g.medium", "t4g.large",
-      "c6g.medium", "c6g.large", "c6g.xlarge",
-      "c7g.medium", "c7g.large", "c7g.xlarge",
-    ], var.instance_type)
-    error_message = "instance_type must be one of the supported ARM64/Graviton types."
-  }
+variable "eip_allocation_ids" {
+  description = "Existing Elastic IP allocations: eips_per_az of them for each public subnet, in subnet order. Empty allocates new ones."
+  type        = list(string)
+  default     = []
 }
 
 variable "desired_capacity" {
-  description = "Number of NAT instances to run."
+  description = "Gateways to run. At least one per Availability Zone."
   type        = number
   default     = 2
-
-  validation {
-    condition     = var.desired_capacity >= 1 && var.desired_capacity <= 10
-    error_message = "desired_capacity must be between 1 and 10."
-  }
 }
 
 variable "min_size" {
-  description = "Minimum number of NAT instances."
+  description = "Smallest number of gateways the Auto Scaling group keeps."
   type        = number
   default     = 1
-
-  validation {
-    condition     = var.min_size >= 1 && var.min_size <= 10
-    error_message = "min_size must be between 1 and 10."
-  }
 }
 
 variable "max_size" {
-  description = "Maximum number of NAT instances."
+  description = "Largest number of gateways the Auto Scaling group runs."
   type        = number
   default     = 3
+}
 
-  validation {
-    condition     = var.max_size >= 1 && var.max_size <= 10
-    error_message = "max_size must be between 1 and 10."
-  }
+variable "gateway_version" {
+  description = "latest, stable, or a published version such as 1.0.18."
+  type        = string
+  default     = "latest"
+}
+
+variable "instance_type" {
+  description = "Graviton instance type for each gateway."
+  type        = string
+  default     = "t4g.small"
+}
+
+variable "enable_cloudwatch" {
+  description = "Publish gateway metrics and logs to CloudWatch."
+  type        = bool
+  default     = true
+}
+
+variable "log_retention_days" {
+  description = "Days to keep the gateway's CloudWatch logs."
+  type        = number
+  default     = 7
+}
+
+variable "warp_token_parameter_prefix" {
+  description = "SSM parameter prefix holding one Cloudflare connector token per Availability Zone, read as <prefix>/<az-name>. Empty disables the Cloudflare connector."
+  type        = string
+  default     = ""
+}
+
+variable "warp_client_cidrs" {
+  description = "CIDRs that Cloudflare WARP clients source from. Only used with a connector token prefix."
+  type        = list(string)
+  default     = ["100.96.0.0/12"]
+}
+
+variable "ship_connection_receipts" {
+  description = "Which connection receipts the gateways copy to the dashboard: Off, Failures or All."
+  type        = string
+  default     = "Off"
+}
+
+variable "siem_hec_token_parameter" {
+  description = "Name of an SSM SecureString holding an HTTP Event Collector token. Empty disables HEC shipping."
+  type        = string
+  default     = ""
+}
+
+variable "siem_hec_url" {
+  description = "Splunk-compatible HEC endpoint. Only used with a HEC token parameter."
+  type        = string
+  default     = "https://hec.huntress.io/services/collector"
+}
+
+variable "siem_syslog_target" {
+  description = "Syslog collector, for example udp://10.0.1.20:514. Empty disables syslog shipping."
+  type        = string
+  default     = ""
+}
+
+variable "siem_sources" {
+  description = "Records the SIEM sinks receive: any of connections, events, journal."
+  type        = list(string)
+  default     = ["connections", "events", "journal"]
+}
+
+variable "huntress_account_key_parameter" {
+  description = "Name of an SSM SecureString holding a Huntress account key. Empty skips the Huntress agent."
+  type        = string
+  default     = ""
+}
+
+variable "huntress_organization_key" {
+  description = "Huntress organization the gateways' agents join. Required with the account key parameter."
+  type        = string
+  default     = ""
+}
+
+variable "huntress_agent_tags" {
+  description = "Tags for the Huntress agents."
+  type        = list(string)
+  default     = []
+}
+
+variable "max_connections_per_source" {
+  description = "Most connections one source address may hold at once. null keeps the gateway's default (4096); 0 removes the limit."
+  type        = number
+  default     = null
+}
+
+variable "max_connections" {
+  description = "Size of the connection table. null sizes it from instance memory."
+  type        = number
+  default     = null
+}
+
+variable "enable_ssm_agent" {
+  description = "Run the Systems Manager agent on the gateways, which allows a root shell through Session Manager. Off by default."
+  type        = bool
+  default     = false
+}
+
+variable "auto_update_enabled" {
+  description = "With gateway_version latest or stable, replace the gateways by instance refresh when a newer AMI is published on that channel."
+  type        = bool
+  default     = true
+}
+
+variable "update_check_schedule" {
+  description = "EventBridge schedule for the update check, for example rate(1 day)."
+  type        = string
+  default     = "rate(1 day)"
+}
+
+variable "update_notification_email" {
+  description = "Address notified when an instance refresh starts for a new AMI. Empty skips it."
+  type        = string
+  default     = ""
+}
+
+variable "tags" {
+  description = "Tags for the stack and every resource in it."
+  type        = map(string)
+  default     = {}
 }

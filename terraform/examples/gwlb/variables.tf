@@ -1,77 +1,52 @@
 variable "region" {
-  description = "AWS region to deploy into."
+  description = "Region to deploy in. null uses the AWS CLI's configured region."
   type        = string
+  default     = null
 }
 
 variable "name" {
-  description = "Name prefix for all resources (max 24 characters)."
+  description = "Name for the stack and the VPC."
   type        = string
-  default     = "metaphor-gw"
-}
-
-variable "vpc_id" {
-  description = "VPC where Metaphor Gateway is deployed."
-  type        = string
+  default     = "metaphor-gwlb"
 }
 
 variable "vpc_cidr" {
-  description = "CIDR block of the VPC."
+  description = "CIDR of the VPC this example creates."
   type        = string
+  default     = "10.0.0.0/16"
 }
 
-variable "endpoint_subnet_ids" {
-  description = "Subnets for the GWLB endpoints and NAT instances, one per AZ."
-  type        = list(string)
-}
-
-variable "private_route_table_ids" {
-  description = "Private route tables, paired by index with endpoint_subnet_ids."
-  type        = list(string)
-}
-
-variable "public_subnet_ids" {
-  description = "Public subnets for NAT egress, one per AZ, paired by index with endpoint_subnet_ids."
-  type        = list(string)
-}
-
-variable "eips_per_az" {
-  description = "Pre-allocated EIPs per AZ (0 = ephemeral, 1 = stable with flap, 2+ = blue/green pool)."
+variable "az_count" {
+  description = "Availability Zones to span, each with its own gateway and egress address."
   type        = number
-  default     = 0
-}
+  default     = 2
 
-variable "eip_allocation_ids" {
-  description = "Existing EIP allocation IDs, eips_per_az per public subnet, in subnet order."
-  type        = list(string)
-  default     = []
-}
-
-variable "gateway_version" {
-  description = "Metaphor Gateway version ('latest' or a published version)."
-  type        = string
-  default     = "latest"
+  validation {
+    condition     = var.az_count >= 1 && var.az_count <= 6
+    error_message = "az_count must be between 1 and 6."
+  }
 }
 
 variable "instance_type" {
-  description = "ARM64/Graviton instance type."
+  description = "Graviton instance type for each gateway."
   type        = string
   default     = "t4g.small"
 }
 
-variable "min_size" {
-  description = "Minimum number of NAT instances."
-  type        = number
-  default     = 1
+variable "gateway_version" {
+  description = "latest, stable, or a published version."
+  type        = string
+  default     = "latest"
 }
 
-variable "max_size" {
-  description = "Maximum number of NAT instances."
-  type        = number
-  default     = 3
+variable "warp_token_parameter_prefix" {
+  description = "SSM prefix holding one Cloudflare connector token per Availability Zone. Empty runs without Cloudflare."
+  type        = string
+  default     = ""
 }
 
-variable "desired_capacity" {
-  description = "Number of NAT instances to run."
-  type        = number
-  default     = 2
+variable "create_test_workload" {
+  description = "Launch a t4g.nano in each private subnet, reachable through Systems Manager, to see egress work."
+  type        = bool
+  default     = false
 }
