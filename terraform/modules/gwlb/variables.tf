@@ -75,7 +75,7 @@ variable "max_size" {
 }
 
 variable "gateway_version" {
-  description = "latest, stable, or a published version such as 1.0.18."
+  description = "latest, stable, or a published version such as 1.0.19."
   type        = string
   default     = "latest"
 }

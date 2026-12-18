@@ -1,5 +1,5 @@
 # Metaphor Gateway: NAT gateway (one gateway, no load balancer).
-# Generated from release v1.0.18. Do not edit: the next release overwrites this file.
+# Generated from release v1.0.19. Do not edit: the next release overwrites this file.
 #
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
@@ -585,14 +585,14 @@ Resources:
                     cloudwatch:namespace:
                       - Flow/NAT
                       - CWAgent
-        - PolicyName: FlowGossip
+        - PolicyName: FlowDeploymentIdentity
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
                   - ssm:GetParameter
-                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/deployment-identity'
               - Effect: Allow
                 Action:
                   - kms:Decrypt
@@ -769,7 +769,7 @@ Resources:
       Timeout: 300
       Code:
         ZipFile: |
-          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/network_details.py
+          # BEGIN generated from metaphor-gateway-manager@5135e7476f522c4446915d92f4d00e8da3ae57ce src/network_details.py
           """Custom resource: a managed prefix list that tracks a VPC's or subnets' CIDRs.
 
           Security groups can only name an address range, and a CIDR typed into a stack
@@ -1032,7 +1032,7 @@ Resources:
       Name: !Sub '${AWS::StackName}-vpc'
       VpcId: !Ref VpcId
 
-  GossipSecretFunctionRole:
+  DeploymentIdentityFunctionRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -1051,8 +1051,8 @@ Resources:
                 Action:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/lambda/gossip-secret:*'
-        - PolicyName: GossipSecretManage
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/flow/${AWS::StackName}/lambda/deployment-identity:*'
+        - PolicyName: DeploymentIdentityManage
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
@@ -1060,33 +1060,45 @@ Resources:
                 Action:
                   - ssm:PutParameter
                   - ssm:DeleteParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/deployment-identity'
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:DeleteParameter
                 Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
 
-  GossipSecretLogGroup:
+  DeploymentIdentityLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName: !Sub '/flow/${AWS::StackName}/lambda/gossip-secret'
+      LogGroupName: !Sub '/flow/${AWS::StackName}/lambda/deployment-identity'
       RetentionInDays: 14
 
-  GossipSecretFunction:
+  DeploymentIdentityFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub '${AWS::StackName}-gossip-secret'
+      FunctionName: !Sub '${AWS::StackName}-deployment-identity'
       Runtime: python3.12
       Handler: index.handler
-      Role: !GetAtt GossipSecretFunctionRole.Arn
+      Role: !GetAtt DeploymentIdentityFunctionRole.Arn
       LoggingConfig:
-        LogGroup: !Ref GossipSecretLogGroup
+        LogGroup: !Ref DeploymentIdentityLogGroup
       Timeout: 60
       Code:
         ZipFile: |
-          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/gossip_secret.py
-          """Custom resource: the gossip HMAC key as an SSM SecureString.
+          # BEGIN generated from metaphor-gateway-manager@5135e7476f522c4446915d92f4d00e8da3ae57ce src/deployment_identity.py
+          """Custom resource: the deployment identity secret as an SSM SecureString.
 
-          Create writes a random 32-byte key to ParameterName (and leaves an existing one
-          alone, so a replaced resource keeps the key the running gateways hold). Delete
-          removes it. Update is a no-op. The gateways read it through
-          FLOW_GOSSIP_SECRET_SOURCE=ssm://<ParameterName>.
+          Every gateway of a deployment derives the same signing key from this secret, so
+          its value must outlive a rename: a deployment that comes back with a different
+          value is a different deployment to whoever trusted the first one.
+
+          Create writes a random 32-byte secret to ParameterName. It leaves an existing
+          one alone, and when PreviousParameterName names a parameter that exists it
+          writes that value instead of a new one. An Update that changes ParameterName
+          does the same from the old name and returns the new name as the physical id,
+          so CloudFormation then deletes the old parameter. Any other Update is a no-op.
+          Delete removes the parameter. The gateways read it through
+          FLOW_DEPLOYMENT_SECRET_SOURCE=ssm://<ParameterName>.
           """
 
           import base64
@@ -1112,13 +1124,13 @@ Resources:
           SEND_BACKOFF_SECONDS = 1
 
 
-          def cfn_send(event, context, status, data, sleep=time.sleep):
+          def cfn_send(event, context, status, data, sleep=time.sleep, physical_id=None):
               """PUT the response. Returns whether CloudFormation accepted it; never
               raises, so a failure in an except path cannot become a second failure."""
               body = json.dumps({
                   "Status": status,
                   "Reason": "See " + context.log_stream_name,
-                  "PhysicalResourceId": event.get("PhysicalResourceId", context.log_stream_name),
+                  "PhysicalResourceId": physical_id or event.get("PhysicalResourceId", context.log_stream_name),
                   "StackId": event["StackId"],
                   "RequestId": event["RequestId"],
                   "LogicalResourceId": event["LogicalResourceId"],
@@ -1137,35 +1149,65 @@ Resources:
               return False
 
 
+          def read(ssm, name):
+              """The parameter's value, or None when it does not exist."""
+              try:
+                  return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
+              except ssm.exceptions.ParameterNotFound:
+                  return None
+
+
+          def ensure(ssm, name, previous):
+              """Make sure `name` holds a secret: its own, else `previous`'s, else a new one."""
+              carried = read(ssm, previous) if previous and previous != name else None
+              if carried is not None:
+                  source = "carried"
+              else:
+                  carried = base64.b64encode(secrets.token_bytes(32)).decode()
+                  source = "generated"
+              try:
+                  ssm.put_parameter(Name=name, Value=carried, Type="SecureString", Overwrite=False)
+              except ssm.exceptions.ParameterAlreadyExists:
+                  source = "kept"
+              logger.info("deployment identity %s ready (source=%s previous=%s)", name, source, previous or "none")
+
+
           def handler(event, context):
-              name = event.get("ResourceProperties", {}).get("ParameterName")
+              props = event.get("ResourceProperties", {})
+              name = props.get("ParameterName")
+              physical_id = None
               try:
                   if not name:
                       raise ValueError("ParameterName is required")
                   ssm = boto3.client("ssm")
-                  if event["RequestType"] == "Delete":
+                  request = event["RequestType"]
+                  if request == "Delete":
                       try:
                           ssm.delete_parameter(Name=name)
                       except ssm.exceptions.ParameterNotFound:
                           pass
-                  elif event["RequestType"] == "Create":
-                      secret = base64.b64encode(secrets.token_bytes(32)).decode()
-                      try:
-                          ssm.put_parameter(Name=name, Value=secret, Type="SecureString", Overwrite=False)
-                      except ssm.exceptions.ParameterAlreadyExists:
-                          pass
-                  cfn_send(event, context, "SUCCESS", {"ParameterName": name})
+                  elif request == "Create":
+                      ensure(ssm, name, props.get("PreviousParameterName"))
+                  elif request == "Update":
+                      old = event.get("OldResourceProperties", {}).get("ParameterName")
+                      if old and old != name:
+                          # A new physical id makes CloudFormation delete the old
+                          # parameter once the update has succeeded, and not before.
+                          ensure(ssm, name, old)
+                          physical_id = name
+                  cfn_send(event, context, "SUCCESS", {"ParameterName": name}, physical_id=physical_id)
               except Exception as e:
-                  logger.error("gossip secret %s for %s failed (reason=ssm_error): %s: %s",
+                  logger.error("deployment identity %s for %s failed (reason=ssm_error): %s: %s",
                                event["RequestType"], name, type(e).__name__, e)
                   cfn_send(event, context, "FAILED", {"Error": str(e)})
           # END generated
 
-  GossipHmacSecret:
-    Type: Custom::GossipSecret
+  DeploymentIdentitySecret:
+    Type: Custom::DeploymentIdentity
     Properties:
-      ServiceToken: !GetAtt GossipSecretFunction.Arn
-      ParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
+      ServiceToken: !GetAtt DeploymentIdentityFunction.Arn
+      ParameterName: !Sub '/flow/${AWS::StackName}/deployment-identity'
+      PreviousParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
 
   EgressEni:
     Type: AWS::EC2::NetworkInterface
@@ -1310,7 +1352,7 @@ Resources:
               FLOW_INTERNET_ENI_DEVICE_INDEX=1
               FLOW_CUTOVER_SIGNAL=true
               FLOW_DEPLOYMENT_ID=${AWS::StackId}
-              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
+              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/deployment-identity
             - CfEnabled: !If [HasWarpToken, 'true', 'false']
               WarpTokenSsmPrefix: !If [HasWarpToken, !Ref WarpTokenParameterPrefix, '']
               WarpClientCidrsResolved: !If [HasWarpToken, !Ref WarpClientCidrs, '']
@@ -1411,7 +1453,7 @@ Resources:
           NOTIFY_TOPIC_ARN: !If [AutoRefreshEnabled, !Ref AmiUpdateTopic, '']
       Code:
         ZipFile: |
-          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/nat_cutover.py
+          # BEGIN generated from metaphor-gateway-manager@5135e7476f522c4446915d92f4d00e8da3ae57ce src/nat_cutover.py
           """NAT-only cutover Lambda.
 
           The NAT-only gateway is an Auto Scaling group of one. Its private route tables
@@ -1873,7 +1915,7 @@ Resources:
       - CutoverInvokeConfig
       - FlowCutoverSignalPolicy
       - NatVpcIngressRule
-      - GossipHmacSecret
+      - DeploymentIdentitySecret
       - EgressEni
     UpdatePolicy:
       AutoScalingRollingUpdate:
@@ -2020,7 +2062,7 @@ Resources:
           TOPIC_ARN: !If [AutoRefreshEnabled, !Ref AmiUpdateTopic, '']
       Code:
         ZipFile: |
-          # BEGIN generated from metaphor-gateway-manager@d9c36d3b933d9d7fbc0dcdb0b5f82766af1863ac src/ami_updater.py
+          # BEGIN generated from metaphor-gateway-manager@5135e7476f522c4446915d92f4d00e8da3ae57ce src/ami_updater.py
           """Rolls Network by Metaphor Auto Scaling groups onto a newer 'latest' or 'stable' AMI.
 
           Runs on a schedule. For each group in ASG_NAMES it compares the AMIs the

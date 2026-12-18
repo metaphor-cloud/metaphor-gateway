@@ -1,5 +1,5 @@
 # Metaphor Gateway: Gateway Load Balancer fleet, Lambda functions from the metaphor-gateway-manager application.
-# Generated from release v1.0.18. Do not edit: the next release overwrites this file.
+# Generated from release v1.0.19. Do not edit: the next release overwrites this file.
 #
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
@@ -617,7 +617,7 @@ Parameters:
 
   GatewayManagerVersion:
     Type: String
-    Default: '1.0.0'
+    Default: '2.0.0'
     Description: SemanticVersion of the metaphor-gateway-manager SAR application to deploy.
 
 Rules:
@@ -946,14 +946,14 @@ Resources:
                     cloudwatch:namespace:
                       - Flow/NAT
                       - CWAgent
-        - PolicyName: FlowGossip
+        - PolicyName: FlowDeploymentIdentity
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
                   - ssm:GetParameter
-                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/deployment-identity'
               - Effect: Allow
                 Action:
                   - kms:Decrypt
@@ -1033,21 +1033,12 @@ Resources:
       LogGroupName: !Sub '/flow/${AWS::StackName}/nat/system'
       RetentionInDays: !Ref LogRetentionDays
 
-  GossipIngressRule:
-    Type: AWS::EC2::SecurityGroupIngress
+  DeploymentIdentitySecret:
+    Type: Custom::DeploymentIdentity
     Properties:
-      GroupId: !Ref GeneveSecurityGroup
-      IpProtocol: udp
-      FromPort: 7470
-      ToPort: 7470
-      SourceSecurityGroupId: !Ref GeneveSecurityGroup
-      Description: Gossip state sync between Flow peers
-
-  GossipHmacSecret:
-    Type: Custom::GossipSecret
-    Properties:
-      ServiceToken: !GetAtt GatewayManager.Outputs.GossipSecretServiceToken
-      ParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
+      ServiceToken: !GetAtt GatewayManager.Outputs.DeploymentIdentityServiceToken
+      ParameterName: !Sub '/flow/${AWS::StackName}/deployment-identity'
+      PreviousParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
 
   EipCleanup:
     Type: Custom::EipCleanup
@@ -1105,10 +1096,8 @@ Resources:
               FLOW_HUNTRESS_TAGS=${HuntressAgentTags}
               GENEVE_ENABLED=true
               GENEVE_PORT=6081
-              FLOW_GOSSIP_ENABLED=true
-              FLOW_GOSSIP_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
               FLOW_DEPLOYMENT_ID=${AWS::StackId}
-              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
+              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/deployment-identity
               FLOW_GWLB_ARN=${GatewayLoadBalancer}
             - CfEnabled: !If [HasWarpToken, 'true', 'false']
               WarpTokenSsmPrefix: !If [HasWarpToken, !Ref WarpTokenParameterPrefix, '']
@@ -1120,7 +1109,7 @@ Resources:
     DependsOn:
       - PrivateRoute1
       - GWLBListener
-      - GossipHmacSecret
+      - DeploymentIdentitySecret
       - GatewayManager
       - EipCleanup
     UpdatePolicy:

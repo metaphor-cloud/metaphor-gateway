@@ -1,5 +1,5 @@
 # Metaphor Gateway: NAT gateway, Lambda functions from the metaphor-gateway-manager application.
-# Generated from release v1.0.18. Do not edit: the next release overwrites this file.
+# Generated from release v1.0.19. Do not edit: the next release overwrites this file.
 #
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
@@ -497,7 +497,7 @@ Parameters:
 
   GatewayManagerVersion:
     Type: String
-    Default: '1.0.0'
+    Default: '2.0.0'
     Description: SemanticVersion of the metaphor-gateway-manager SAR application to deploy.
 
 Rules:
@@ -604,14 +604,14 @@ Resources:
                     cloudwatch:namespace:
                       - Flow/NAT
                       - CWAgent
-        - PolicyName: FlowGossip
+        - PolicyName: FlowDeploymentIdentity
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
                 Action:
                   - ssm:GetParameter
-                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/gossip-hmac'
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${AWS::StackName}/deployment-identity'
               - Effect: Allow
                 Action:
                   - kms:Decrypt
@@ -725,11 +725,12 @@ Resources:
       Name: !Sub '${AWS::StackName}-vpc'
       VpcId: !Ref VpcId
 
-  GossipHmacSecret:
-    Type: Custom::GossipSecret
+  DeploymentIdentitySecret:
+    Type: Custom::DeploymentIdentity
     Properties:
-      ServiceToken: !GetAtt GatewayManager.Outputs.GossipSecretServiceToken
-      ParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
+      ServiceToken: !GetAtt GatewayManager.Outputs.DeploymentIdentityServiceToken
+      ParameterName: !Sub '/flow/${AWS::StackName}/deployment-identity'
+      PreviousParameterName: !Sub '/flow/${AWS::StackName}/gossip-hmac'
 
   EgressEni:
     Type: AWS::EC2::NetworkInterface
@@ -874,7 +875,7 @@ Resources:
               FLOW_INTERNET_ENI_DEVICE_INDEX=1
               FLOW_CUTOVER_SIGNAL=true
               FLOW_DEPLOYMENT_ID=${AWS::StackId}
-              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/gossip-hmac
+              FLOW_DEPLOYMENT_SECRET_SOURCE=ssm:///flow/${AWS::StackName}/deployment-identity
             - CfEnabled: !If [HasWarpToken, 'true', 'false']
               WarpTokenSsmPrefix: !If [HasWarpToken, !Ref WarpTokenParameterPrefix, '']
               WarpClientCidrsResolved: !If [HasWarpToken, !Ref WarpClientCidrs, '']
@@ -887,7 +888,7 @@ Resources:
       - GatewayManager
       - FlowCutoverSignalPolicy
       - NatVpcIngressRule
-      - GossipHmacSecret
+      - DeploymentIdentitySecret
       - EgressEni
     UpdatePolicy:
       AutoScalingRollingUpdate:

@@ -126,7 +126,7 @@ The load balancer template takes `EipsPerAz`:
 
 - `latest`: the newest published release.
 - `stable`: the newest release that stayed the latest for two days.
-- a version such as `1.0.18`: that release, until you change it.
+- a version such as `1.0.19`: that release, until you change it.
 
 With `latest` or `stable`, the stack checks for a newer AMI on a schedule
 (`UpdateCheckSchedule`, daily by default) and replaces the gateways by instance
