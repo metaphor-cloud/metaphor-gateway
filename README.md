@@ -162,8 +162,10 @@ the template refuses it, because the client does not fit in its memory.
 
 ## Notes
 
-- **Instance types.** Graviton only: `t4g.nano` to `t4g.large`, and `c6g` and
-  `c7g` from `medium` to `xlarge`. The default is `t4g.small`.
+- **Instance types.** Graviton only: `t4g.nano` to `t4g.large`; `c6g`, `c7g`,
+  `c6gn` and `c7gn` from `medium` to `16xlarge`; `c8g` and `c8gn` from `medium`
+  to `48xlarge`. EC2 does not offer every family in every region. The default
+  is `t4g.small`.
 - **Shell access.** There is no SSH, and the Systems Manager agent is off. Set
   `EnableSsmAgent` to `true` to allow Session Manager, which gives a root shell
   to anyone in the account who may start a session.
